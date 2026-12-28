@@ -1,0 +1,711 @@
+/// The boxes that become HTML, and the pieces every builder uses.
+namespace hematex
+
+// ---- Styles ----
+
+/// TeX's eight styles by number: display, text, script and scriptscript, each plain and then cramped.
+pub const STYLE_DISPLAY: u8 = 0
+pub const STYLE_TEXT: u8 = 2
+pub const STYLE_SCRIPT: u8 = 4
+pub const STYLE_SCRIPTSCRIPT: u8 = 6
+
+const SUP_STYLE: [u8; 8] = [4, 5, 4, 5, 6, 7, 6, 7]
+const SUB_STYLE: [u8; 8] = [5, 5, 5, 5, 7, 7, 7, 7]
+const NUM_STYLE: [u8; 8] = [2, 3, 4, 5, 6, 7, 6, 7]
+const DEN_STYLE: [u8; 8] = [3, 3, 5, 5, 7, 7, 7, 7]
+const CRAMPED_STYLE: [u8; 8] = [1, 1, 3, 3, 5, 5, 7, 7]
+const PLAIN_STYLE: [u8; 8] = [0, 1, 2, 3, 2, 3, 2, 3]
+
+pub fn sup_style(s: u8) -> u8 { SUP_STYLE[s] }
+pub fn sub_style(s: u8) -> u8 { SUB_STYLE[s] }
+
+const SCRIPT_SIZE: [u8; 11] = [1, 1, 1, 2, 2, 3, 4, 6, 7, 8, 10]
+const SCRIPTSCRIPT_SIZE: [u8; 11] = [1, 1, 1, 1, 1, 1, 2, 3, 6, 7, 9]
+const SIZE_FACTOR: [f64; 11] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.44, 1.728, 2.074, 2.488]
+const BASE_SIZE: u8 = 6
+
+/// How things are drawn at a place in the formula.
+@derive(Copy)
+pub struct Options {
+    style: u8
+    size: u8 = 6
+    text_size: u8 = 6
+    phantom: bool = false
+    /// Names: the maths font, then family, weight and shape of text.
+    font: u32 = 0
+    family: u32 = 0
+    weight: u32 = 0
+    shape: u32 = 0
+    color: u32 = 0
+}
+
+priv fn size_at(size: u8, style: u8) -> u8 {
+    match style >> 1 {
+        0 | 1 => size
+        2 => SCRIPT_SIZE[size - 1]
+        _ => SCRIPTSCRIPT_SIZE[size - 1]
+    }
+}
+
+pub fn Options.having_style(o: Options, style: u8) -> Options {
+    if o.style == style { o } else { Options { style, size: size_at(o.text_size, style), ..o } }
+}
+pub fn Options.cramped(o: Options) -> Options { o.having_style(CRAMPED_STYLE[o.style]) }
+pub fn Options.having_size(o: Options, size: u8) -> Options {
+    if o.size == size && o.text_size == size { o } else { Options { style: PLAIN_STYLE[o.style], size, text_size: size, ..o } }
+}
+pub fn Options.base_style(o: Options, style: u8) -> Options {
+    let size = size_at(BASE_SIZE, style)
+    if o.size == size && o.text_size == BASE_SIZE && o.style == style { o } else { Options { style, size, ..o } }
+}
+pub fn Options.base_sizing(o: Options) -> Options {
+    Options { style: PLAIN_STYLE[o.style], size: if o.style < 4 { 6 } else if o.style < 6 { 3 } else { 1 }, ..o }
+}
+pub fn Options.with_font(o: Options, font: u32) -> Options { Options { font, ..o } }
+@inline
+pub fn Options.factor(o: Options) -> f64 { SIZE_FACTOR[o.size - 1] }
+pub fn Options.is_display(o: Options) -> bool { o.style < 2 }
+@inline
+pub fn Options.is_tight(o: Options) -> bool { o.style >= 4 }
+pub fn Options.paint(o: Options) -> u32 { if o.phantom { S_transparent } else { o.color } }
+
+/// TeX's font parameters, which come in three sizes.
+pub fn Options.metric(o: Options, text: f64, script: f64, scriptscript: f64) -> f64 {
+    if o.size >= 5 { text } else if o.size >= 3 { script } else { scriptscript }
+}
+pub const X_HEIGHT: f64 = 0.431
+pub const AXIS: f64 = 0.25
+pub const PT_PER_EM: f64 = 10.0
+pub fn Options.quad(o: Options) -> f64 { o.metric(1.0, 1.171, 1.472) }
+pub fn Options.rule(o: Options) -> f64 { o.metric(0.04, 0.049, 0.049) }
+
+/// A size in em of the current font.
+pub fn Ctx.length(c: Ctx, id: u32, o: Options) -> f64 { c.measure(c.sizes[id], o) }
+
+pub fn Ctx.measure(c: Ctx, s: Size, o: Options) -> f64 {
+    let scale: f64 = match s.unit {
+        .Mu => o.quad() / 18.0
+        .Ex | .Em => {
+            let t = if o.is_tight() { o.having_style(PLAIN_STYLE[o.style]) } else { o }
+            let v = if s.unit == .Ex { X_HEIGHT } else { t.quad() }
+            if o.is_tight() { v * (t.factor() / o.factor()) } else { v }
+        }
+        _ => {
+            let pt: f64 = match s.unit {
+                .Mm => 7227.0 / 2540.0
+                .Cm => 7227.0 / 254.0
+                .In => 72.27
+                .Bp | .Px => 803.0 / 800.0
+                .Pc => 12.0
+                .Dd => 1238.0 / 1157.0
+                .Cc => 14856.0 / 1157.0
+                .Nd => 685.0 / 642.0
+                .Nc => 1370.0 / 107.0
+                .Sp => 1.0 / 65536.0
+                _ => 1.0
+            }
+            pt / PT_PER_EM / o.factor()
+        }
+    }
+    min(s.number * scale, c.set.max_size)
+}
+
+pub fn min(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+pub fn max(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+// ---- Attributes and styles ----
+
+/// A value of a style or an attribute, kept as numbers until it is written.
+@derive(Copy)
+pub enum Value {
+    Name(u32)
+    Em(f64)
+    /// `width:1em`, `0 1em` and `calc(100% - 1em)`.
+    WidthEm(f64)
+    ZeroEm(f64)
+    CalcEm(f64)
+    ViewBox { w: f64, h: f64 }
+}
+
+/// Linked in the order they were set, as JavaScript objects keep it.
+@derive(Copy)
+pub struct Prop { key: u32, value: Value, next: u32 = 0 }
+
+pub fn Ctx.set_prop(mut c: Ctx, mut head: u32, key: u32, value: Value) {
+    let last: u32 = 0
+    let p = head
+    while p != 0 {
+        if c.props[p].key == key {
+            c.props[p].value = value
+            return
+        }
+        last = p
+        p = c.props[p].next
+    }
+    c.props.push(Prop { key, value })
+    let id = (c.props.len() - 1).to_u32()
+    if last == 0 { head = id } else { c.props[last].next = id }
+}
+
+pub fn Ctx.prop_name(c: Ctx, head: u32, key: u32) -> u32 {
+    let p = head
+    while p != 0 {
+        if c.props[p].key == key { return if c.props[p].value is .Name(n) { n } else { 0 } }
+        p = c.props[p].next
+    }
+    0
+}
+
+pub fn Ctx.style(mut c: Ctx, id: u32, key: u32, value: Value) {
+    let head = c.boxes[id].style
+    c.set_prop(mut head, key, value)
+    c.boxes[id].style = head
+}
+
+pub fn Ctx.style_em(mut c: Ctx, id: u32, key: u32, v: f64) { c.style(id, key, .Em(v)) }
+
+pub fn Ctx.attr(mut c: Ctx, id: u32, key: u32, value: Value) {
+    let head = c.boxes[id].attrs
+    c.set_prop(mut head, key, value)
+    c.boxes[id].attrs = head
+}
+
+// ---- Boxes ----
+
+/// `Path` is one of KaTeX's own paths; the four after it are computed from `a` and `b`.
+@derive(Copy, Eq)
+pub enum BoxKind { Span, Anchor, Image, Symbol, Fragment, Svg, Path, Root, Phase, Inner, Tall, Line, Mathml }
+
+@derive(Copy)
+pub struct HBox {
+    kind: BoxKind
+    classes: List = List {}
+    /// Children; for a symbol the names its text is made of.
+    kids: List = List {}
+    style: u32 = 0
+    attrs: u32 = 0
+    height: f64 = 0.0
+    depth: f64 = 0.0
+    font_size: f64 = 0.0
+    italic: f64 = 0.0
+    skew: f64 = 0.0
+    width: f64 = 0.0
+    /// For paths: which one, and its measures.
+    name: u32 = 0
+    a: f64 = 0.0
+    b: f64 = 0.0
+    /// For \middle: the delimiter, and one more than its options in `Ctx.styles`.
+    middle: u32 = 0
+    middle_style: u32 = 0
+}
+
+pub fn Ctx.add(mut c: Ctx, b: HBox) -> u32 {
+    c.boxes.push(b)
+    (c.boxes.len() - 1).to_u32()
+}
+
+pub fn Ctx.class(mut c: Ctx, id: u32, name: u32) {
+    let l = c.boxes[id].classes
+    c.push(mut l, name)
+    c.boxes[id].classes = l
+}
+
+pub fn Ctx.has_class(c: Ctx, id: u32, name: u32) -> bool {
+    let l = c.boxes[id].classes
+    for i in 0..l.len {
+        if c.at(l, i) == name { return true }
+    }
+    false
+}
+
+/// The first class, which is the one that says what kind of atom a box is.
+pub fn Ctx.first_class(c: Ctx, id: u32) -> u32 {
+    let l = c.boxes[id].classes
+    if l.len == 0 { 0 } else { c.at(l, 0) }
+}
+
+pub fn Ctx.kid(mut c: Ctx, id: u32, at: u32, kid: u32) {
+    let l = c.boxes[id].kids
+    c.insert(mut l, at, kid)
+    c.boxes[id].kids = l
+}
+
+/// Height and depth of the tallest children.
+pub fn Ctx.fit(mut c: Ctx, id: u32) {
+    let l = c.boxes[id].kids
+    let height: f64 = 0.0
+    let depth: f64 = 0.0
+    let font_size: f64 = 0.0
+    for i in 0..l.len {
+        let k = c.at(l, i)
+        height = max(height, c.boxes[k].height)
+        depth = max(depth, c.boxes[k].depth)
+        font_size = max(font_size, c.boxes[k].font_size)
+    }
+    c.boxes[id].height = height
+    c.boxes[id].depth = depth
+    c.boxes[id].font_size = font_size
+}
+
+/// A span without options: it gets neither colour nor size.
+pub fn Ctx.bare(mut c: Ctx, classes: [u32], kids: [u32]) -> u32 {
+    let cl = c.list(classes)
+    let kl = c.list(kids)
+    let id = c.add(HBox { kind: .Span, classes: cl, kids: kl })
+    c.fit(id)
+    id
+}
+
+pub fn Ctx.dress(mut c: Ctx, id: u32, o: Options) {
+    if o.is_tight() { c.class(id, S_mtight) }
+    if o.paint() != 0 { c.style(id, S_color, .Name(o.paint())) }
+}
+
+pub fn Ctx.span(mut c: Ctx, classes: [u32], kids: [u32], o: Options) -> u32 {
+    let id = c.bare(classes, kids)
+    c.dress(id, o)
+    id
+}
+
+/// A span around an SVG, whose size the caller sets.
+pub fn Ctx.svg_span(mut c: Ctx, classes: [u32], svg: u32, o: Options) -> u32 {
+    let cl = c.list(classes)
+    let kl = c.list([svg])
+    let id = c.add(HBox { kind: .Span, classes: cl, kids: kl })
+    c.dress(id, o)
+    id
+}
+
+pub fn Ctx.fragment(mut c: Ctx, kids: [u32]) -> u32 {
+    let kl = c.list(kids)
+    let id = c.add(HBox { kind: .Fragment, kids: kl })
+    c.fit(id)
+    id
+}
+
+pub fn Ctx.wrap_fragment(mut c: Ctx, id: u32, o: Options) -> u32 {
+    if c.boxes[id].kind == .Fragment { c.span([], [id], o) } else { id }
+}
+
+pub fn Ctx.line(mut c: Ctx, class: u32, o: Options, thickness: f64) -> u32 {
+    let id = c.span([class], [], o)
+    let h = max(if thickness != 0.0 { thickness } else { o.rule() }, c.set.min_rule_thickness)
+    c.boxes[id].height = h
+    c.style_em(id, S_border_bottom_width, h)
+    c.boxes[id].font_size = 1.0
+    id
+}
+
+pub fn Ctx.svg(mut c: Ctx, kids: [u32]) -> u32 {
+    let kl = c.list(kids)
+    c.add(HBox { kind: .Svg, kids: kl })
+}
+
+pub fn Ctx.glue(mut c: Ctx, width: f64, o: Options) -> u32 {
+    let id = c.span([S_mspace], [], o)
+    c.style_em(id, S_margin_right, width)
+    id
+}
+
+/// The classes that change the size from `from` to `to`.
+pub fn Ctx.sizing_classes(mut c: Ctx, id: u32, from: u8, to: u8) {
+    if from == to { return }
+    c.class(id, S_katex_sizing)
+    c.class(id, reset_class(from))
+    c.class(id, size_class(to))
+}
+
+pub fn reset_class(size: u8) -> u32 {
+    match size {
+        1 => S_reset_size1, 2 => S_reset_size2, 3 => S_reset_size3, 4 => S_reset_size4, 5 => S_reset_size5, 6 => S_reset_size6
+        7 => S_reset_size7, 8 => S_reset_size8, 9 => S_reset_size9, 10 => S_reset_size10, _ => S_reset_size11
+    }
+}
+
+pub fn size_class(size: u8) -> u32 {
+    match size {
+        1 => S_size1, 2 => S_size2, 3 => S_size3, 4 => S_size4, 5 => S_size5, 6 => S_size6
+        7 => S_size7, 8 => S_size8, 9 => S_size9, 10 => S_size10, _ => S_size11
+    }
+}
+
+// ---- Stacks ----
+
+/// A part of a vertical stack, bottom first: a box or a gap.
+@derive(Copy)
+pub struct Part {
+    id: u32 = 0
+    /// The gap, or how far down a box is moved in `shifted_stack`.
+    size: f64 = 0.0
+    left: Option<f64> = .None
+    right: Option<f64> = .None
+    class: u32 = 0
+    /// Makes room for the slant of the letter under a wide accent.
+    skew: f64 = 0.0
+}
+
+pub fn gap(size: f64) -> Part { Part { size } }
+
+/// Stacks boxes, each moved down from the baseline by its own `size`.
+pub fn Ctx.shifted_stack(mut c: Ctx, parts: [Part]) -> u32 {
+    let depth = 0.0 - parts[0].size - c.boxes[parts[0].id].depth
+    let all: Vec<Part> = [parts[0]]
+    let at = depth
+    for i in 1..parts.len() {
+        let before = parts[i - 1].id
+        let diff = 0.0 - parts[i].size - at - c.boxes[parts[i].id].depth
+        let size = diff - (c.boxes[before].height + c.boxes[before].depth)
+        at = at + diff
+        all.push(gap(size))
+        all.push(parts[i])
+    }
+    c.stack(all, depth)
+}
+
+/// Stacks boxes and gaps up from the first box, whose baseline lies `shift` below that of the whole.
+pub fn Ctx.stack_from_first(mut c: Ctx, parts: [Part], shift: f64) -> u32 {
+    let d = c.boxes[parts[0].id].depth
+    c.stack(parts, 0.0 - d - shift)
+}
+
+/// Stacks boxes and gaps down from `top`.
+pub fn Ctx.stack_from_top(mut c: Ctx, parts: [Part], top: f64) -> u32 {
+    let bottom = top
+    for p in parts { bottom -= if p.id == 0 { p.size } else { c.boxes[p.id].height + c.boxes[p.id].depth } }
+    c.stack(parts, bottom)
+}
+
+/// Stacks boxes and gaps up from `bottom`, a height above the baseline.
+pub fn Ctx.stack(mut c: Ctx, parts: [Part], bottom: f64) -> u32 {
+    let strut_size: f64 = 0.0
+    for p in parts {
+        if p.id != 0 { strut_size = max(max(strut_size, c.boxes[p.id].font_size), c.boxes[p.id].height) }
+    }
+    strut_size += 2.0
+    let strut = c.bare([S_pstrut], [])
+    c.style_em(strut, S_height, strut_size)
+    let kids: Vec<u32> = Vec.with_capacity(parts.len())
+    let low = bottom
+    let high = bottom
+    let at = bottom
+    for p in parts {
+        if p.id == 0 {
+            at += p.size
+        } else {
+            let height = c.boxes[p.id].height
+            let depth = c.boxes[p.id].depth
+            let wrap = if p.class == 0 { c.bare([], [strut, p.id]) } else { c.bare([p.class], [strut, p.id]) }
+            if p.skew > 0.0 {
+                c.style(wrap, S_width, .CalcEm(p.skew))
+                c.style_em(wrap, S_margin_left, p.skew)
+            }
+            c.style_em(wrap, S_top, 0.0 - strut_size - at - depth)
+            if p.left is .Some(v) { c.style_em(wrap, S_margin_left, v) }
+            if p.right is .Some(v) { c.style_em(wrap, S_margin_right, v) }
+            kids.push(wrap)
+            at += height + depth
+        }
+        low = min(low, at)
+        high = max(high, at)
+    }
+    let list = c.bare([S_vlist], kids)
+    c.style_em(list, S_height, high)
+    let table: u32 = 0
+    if low < 0.0 {
+        let inner = c.bare([], [])
+        let below = c.bare([S_vlist], [inner])
+        c.style_em(below, S_height, 0.0 - low)
+        let zw = c.list([S_zwsp])
+        let space = c.add(HBox { kind: .Symbol, kids: zw })
+        let top_strut = c.bare([S_vlist_s], [space])
+        let first = c.bare([S_vlist_r], [list, top_strut])
+        let second = c.bare([S_vlist_r], [below])
+        table = c.bare([S_vlist_t, S_vlist_t2], [first, second])
+    } else {
+        let first = c.bare([S_vlist_r], [list])
+        table = c.bare([S_vlist_t], [first])
+    }
+    c.boxes[table].height = high
+    c.boxes[table].depth = 0.0 - low
+    table
+}
+
+// ---- Symbols ----
+
+@derive(Copy)
+pub struct Metric { depth: f64, height: f64, italic: f64, skew: f64, width: f64 }
+
+/// The font of a family in a weight and shape; 99 where KaTeX has none.
+priv fn text_font(family: u32, weight: u32, shape: u32) -> u8 {
+    let bold = weight == S_textbf
+    let italic = shape == S_textit
+    match family {
+        S_amsrm => if bold || italic { 99 } else { FONT_AMS_REGULAR }
+        S_textrm => if bold && italic { FONT_MAIN_BOLDITALIC } else if bold { FONT_MAIN_BOLD } else if italic { FONT_MAIN_ITALIC } else { FONT_MAIN_REGULAR }
+        S_textsf => if bold && italic { 99 } else if bold { FONT_SANSSERIF_BOLD } else if italic { FONT_SANSSERIF_ITALIC } else { FONT_SANSSERIF_REGULAR }
+        _ => if bold || italic { 99 } else { FONT_TYPEWRITER_REGULAR }
+    }
+}
+
+priv fn missing_font(family: u32, weight: u32, shape: u32) -> ParseError {
+    let base = match family {
+        S_amsrm => "AMS"
+        S_textsf => "SansSerif"
+        _ => "Typewriter"
+    }
+    let bold = if weight == S_textbf { "Bold" } else { "" }
+    let italic = if shape == S_textit { "Italic" } else { "" }
+    internal("Font metrics not found for font: $base-$bold$italic.")
+}
+
+priv fn metric_index(font: u8, unit: u32) -> u64 {
+    if unit < 256 { return METRIC_DENSE[font.to_u64() * 256 + unit.to_u64()].to_u64() }
+    let lo = METRIC_FONT[font].to_u64()
+    let hi = METRIC_FONT[font.to_u64() + 1].to_u64()
+    let i = find(METRIC_CP[lo..hi], unit)
+    if i == hi - lo { 0 } else { lo + i + 1 }
+}
+
+/// The measures of a character, by its first UTF-16 unit.
+pub fn metric(font: u8, unit: u32, mode: Mode) -> Option<Metric> {
+    let i = metric_index(font, unit)
+    if i == 0 {
+        let u = unit
+        let k = find(LOOKALIKE_CP, unit)
+        if k < LOOKALIKE_CP.len() {
+            u = LOOKALIKE_AS[k].to_u32()
+            i = metric_index(font, u)
+        }
+        if i == 0 && mode == .Text && supported(u) { i = metric_index(font, 77) }
+        if i == 0 { return .None }
+    }
+    let k = (i - 1) * 5
+    .Some(Metric {
+        depth: METRIC_VAL[k].to_f64() / 100000.0
+        height: METRIC_VAL[k + 1].to_f64() / 100000.0
+        italic: METRIC_VAL[k + 2].to_f64() / 100000.0
+        skew: METRIC_VAL[k + 3].to_f64() / 100000.0
+        width: METRIC_VAL[k + 4].to_f64() / 100000.0
+    })
+}
+
+/// The character that is drawn for a name.
+pub fn drawn(name: u32, mode: Mode) -> u32 {
+    let r = symbol_text(symbol(mode, name))
+    if r != 0 { r } else { name }
+}
+
+pub fn Ctx.metric_of(c: Ctx, name: u32, font: u8, mode: Mode) -> Option<Metric> {
+    metric(font, c.names.unit(drawn(name, mode)), mode)
+}
+
+const FONT_NAMES: [str; 18] = [
+    "AMS-Regular", "Caligraphic-Regular", "Fraktur-Regular", "Main-Bold", "Main-BoldItalic", "Main-Italic", "Main-Regular"
+    "Math-BoldItalic", "Math-Italic", "SansSerif-Bold", "SansSerif-Italic", "SansSerif-Regular", "Script-Regular"
+    "Size1-Regular", "Size2-Regular", "Size3-Regular", "Size4-Regular", "Typewriter-Regular"
+]
+
+pub fn Ctx.symbol(mut c: Ctx, name: u32, font: u8, mode: Mode, o: Options, classes: [u32]) -> u32 fails { ParseError } {
+    let text = drawn(name, mode)
+    let unit = c.names.unit(text)
+    let cl = c.list(classes)
+    let b = HBox { kind: .Symbol, classes: cl, font_size: o.factor() }
+    if metric(font, unit, mode) is .Some(m) {
+        b.height = m.height
+        b.depth = m.depth
+        b.italic = if mode == .Text || o.font == S_mathit { 0.0 } else { m.italic }
+        b.skew = m.skew
+        b.width = m.width
+    } else {
+        let style: str = FONT_NAMES[font].clone()
+        let in_mode = if mode == .Math { "math" } else { "text" }
+        c.strict("No character metrics for '${c.s(text)}' in style '$style' and mode '$in_mode'", "symbolNotInFont", Loc {})?
+    }
+    let shown = text
+    match unit {
+        0xee => shown = S_i_circ
+        0xef => shown = S_i_uml
+        0xed => shown = S_i_acute
+        0xec => shown = S_i_grave
+        _ => {}
+    }
+    b.kids = c.list([shown])
+    let id = c.add(b)
+    let script = script_class(unit)
+    if script != 0 { c.class(id, script) }
+    c.dress(id, o)
+    id
+}
+
+/// A symbol in the font its table entry names.
+pub fn Ctx.math_symbol(mut c: Ctx, name: u32, mode: Mode, o: Options, class: u32) -> u32 fails { ParseError } {
+    let classes: [u32; 2] = [class, S_mathbf]
+    let from: u64 = if class == 0 { 1 } else { 0 }
+    if o.font == S_boldsymbol && c.metric_of(name, FONT_MAIN_BOLD, mode).is_some() {
+        return c.symbol(name, FONT_MAIN_BOLD, mode, o, classes[from..2])?
+    }
+    let info = symbol(mode, name)
+    if info == 0 && name != '\\' { fail internal("Cannot read properties of undefined (reading 'font')") }
+    if name == '\\' || !symbol_is_ams(info) { return c.symbol(name, FONT_MAIN_REGULAR, mode, o, classes[from..1])? }
+    classes[1] = S_amsrm
+    c.symbol(name, FONT_AMS_REGULAR, mode, o, classes[from..2])?
+}
+
+/// The font file and the MathML variant of a maths font.
+pub fn math_font(name: u32) -> (u8, u32) {
+    match name {
+        S_mathbf => (FONT_MAIN_BOLD, S_bold)
+        S_mathrm => (FONT_MAIN_REGULAR, S_normal)
+        S_mathit | S_textit => (FONT_MAIN_ITALIC, S_italic)
+        S_mathnormal => (FONT_MATH_ITALIC, S_italic)
+        S_mathsfit => (FONT_SANSSERIF_ITALIC, S_sans_serif_italic)
+        S_mathbb => (FONT_AMS_REGULAR, S_double_struck)
+        S_mathcal => (FONT_CALIGRAPHIC_REGULAR, S_script)
+        S_mathfrak => (FONT_FRAKTUR_REGULAR, S_fraktur)
+        S_mathscr => (FONT_SCRIPT_REGULAR, S_script)
+        S_mathsf => (FONT_SANSSERIF_REGULAR, S_sans_serif)
+        _ => (FONT_TYPEWRITER_REGULAR, S_monospace)
+    }
+}
+
+/// Font and class of a letter from Unicode's mathematical alphabets; 99 if KaTeX has no font for it.
+priv fn Ctx.wide_font(c: Ctx, name: u32, mode: Mode) -> (u8, u32) fails { ParseError } {
+    let cp = char_at(c.names.text(name), 0).cp
+    let math = mode == .Math
+    let row: u32 = if cp >= 0x1d400 && cp < 0x1d6a4 {
+        (cp - 0x1d400) / 26
+    } else if cp >= 0x1d7ce && cp <= 0x1d7ff {
+        match (cp - 0x1d7ce) / 10 { 0 => 0, 1 => 99, 2 => 16, 3 => 18, _ => 24 }
+    } else if cp == 0x1d6a5 || cp == 0x1d6a6 {
+        0
+    } else if cp > 0x1d6a6 && cp < 0x1d7ce {
+        99
+    } else {
+        fail c.plain_error("Unsupported character: ${c.s(name)}")
+    }
+    match row {
+        0 | 1 => (FONT_MAIN_BOLD, if math { S_mathbf } else { S_textbf })
+        2 | 3 => (FONT_MATH_ITALIC, if math { S_mathnormal } else { S_textit })
+        4 | 5 => (FONT_MAIN_BOLDITALIC, S_boldsymbol)
+        6 => (FONT_SCRIPT_REGULAR, if math { S_mathscr } else { S_textscr })
+        10 | 11 => (FONT_FRAKTUR_REGULAR, if math { S_mathfrak } else { S_textfrak })
+        12 | 13 => (FONT_AMS_REGULAR, if math { S_mathbb } else { S_textbb })
+        14 | 15 => (FONT_FRAKTUR_REGULAR, if math { S_mathboldfrak } else { S_textboldfrak })
+        16 | 17 => (FONT_SANSSERIF_REGULAR, if math { S_mathsf } else { S_textsf })
+        18 | 19 => (FONT_SANSSERIF_BOLD, if math { S_mathboldsf } else { S_textboldsf })
+        20 | 21 => (FONT_SANSSERIF_ITALIC, if math { S_mathitsf } else { S_textitsf })
+        24 | 25 => (FONT_TYPEWRITER_REGULAR, if math { S_mathtt } else { S_texttt })
+        _ => (99, 0)
+    }
+}
+
+/// A letter, a digit or another ordinary character.
+pub fn Ctx.ord(mut c: Ctx, name: u32, mode: Mode, mathord: bool, o: Options) -> u32 fails { ParseError } {
+    if c.names.unit(name) == 0xd835 {
+        let w = c.wide_font(name, mode)?
+        if w.0 != 99 { return c.symbol(name, w.0, mode, o, [S_mord, w.1])? }
+    }
+    let use_font = mode == .Math || o.font != 0
+    let family = if use_font { o.font } else { o.family }
+    if family != 0 {
+        let font: u8 = 0
+        let classes: [u32; 4] = [S_mord, family, o.weight, o.shape]
+        let n: u64 = 2
+        if family == S_boldsymbol {
+            let slanted = mathord && c.metric_of(name, FONT_MATH_BOLDITALIC, mode).is_some()
+            font = if slanted { FONT_MATH_BOLDITALIC } else { FONT_MAIN_BOLD }
+            classes[1] = if slanted { S_boldsymbol } else { S_mathbf }
+        } else if use_font {
+            font = math_font(family).0
+        } else {
+            font = text_font(family, o.weight, o.shape)
+            n = 4
+            if font == 99 { fail missing_font(family, o.weight, o.shape) }
+        }
+        if c.metric_of(name, font, mode).is_some() { return c.symbol(name, font, mode, o, classes[0..n])? }
+        if font == FONT_TYPEWRITER_REGULAR && (name is S_dash2 | S_dash3 | S_tick2 | S_quote2) {
+            let ch: u32 = if name == S_tick2 { '`' } else if name == S_quote2 { '\'' } else { '-' }
+            let parts: Vec<u32> = []
+            let count: u32 = if name == S_dash3 { 3 } else { 2 }
+            for _ in 0..count { parts.push(c.symbol(ch, font, mode, o, classes[0..n])?) }
+            return c.fragment(parts)
+        }
+    }
+    if mathord { return c.symbol(name, FONT_MATH_ITALIC, mode, o, [S_mord, S_mathnormal])? }
+    let info = symbol(mode, name)
+    let kind = if info != 0 && symbol_is_ams(info) { S_amsrm } else { S_textrm }
+    let font = text_font(kind, o.weight, o.shape)
+    if font == 99 { fail missing_font(kind, o.weight, o.shape) }
+    if kind == S_amsrm {
+        c.symbol(name, font, mode, o, [S_mord, S_amsrm, o.weight, o.shape])?
+    } else {
+        c.symbol(name, font, mode, o, [S_mord, o.weight, o.shape])?
+    }
+}
+
+/// Whether two symbols can share one span.
+priv fn Ctx.can_join(c: Ctx, p: u32, n: u32) -> bool {
+    let a = c.boxes[p]
+    let b = c.boxes[n]
+    if a.kind != .Symbol || b.kind != .Symbol || a.skew != b.skew || a.font_size != b.font_size { return false }
+    let i: u32 = 0
+    let j: u32 = 0
+    loop {
+        while i < a.classes.len && c.at(a.classes, i) == 0 { i += 1 }
+        while j < b.classes.len && c.at(b.classes, j) == 0 { j += 1 }
+        if i == a.classes.len || j == b.classes.len { break }
+        if c.at(a.classes, i) != c.at(b.classes, j) { return false }
+        i += 1
+        j += 1
+    }
+    if i < a.classes.len || j < b.classes.len { return false }
+    if a.italic != 0.0 && c.has_class(p, S_mathnormal) { return false }
+    if a.classes.len == 1 && (c.at(a.classes, 0) is S_mbin | S_mord) { return false }
+    c.same_style(a.style, b.style) && c.same_style(b.style, a.style)
+}
+
+/// Whether every property in `a` is the same in `b`.
+priv fn Ctx.same_style(c: Ctx, a: u32, b: u32) -> bool {
+    let p = a
+    while p != 0 {
+        let q = b
+        while q != 0 && c.props[q].key != c.props[p].key { q = c.props[q].next }
+        if q == 0 { return false }
+        let same = match c.props[p].value {
+            .Name(x) => match c.props[q].value {
+                .Name(y) => x == y
+                _ => false
+            }
+            .Em(x) => match c.props[q].value {
+                .Em(y) => same_length(x, y)
+                _ => false
+            }
+            _ => false
+        }
+        if !same { return false }
+        p = c.props[p].next
+    }
+    true
+}
+
+pub fn Ctx.join_symbols(mut c: Ctx, mut ids: Vec<u32>) {
+    if ids.len() < 2 { return }
+    let kept: u64 = 0
+    for i in 1..ids.len() {
+        let p = ids[kept]
+        let n = ids[i]
+        if c.can_join(p, n) {
+            let text = c.boxes[p].kids
+            let more = c.boxes[n].kids
+            for k in 0..more.len { c.push(mut text, c.at(more, k)) }
+            c.boxes[p].kids = text
+            c.boxes[p].height = max(c.boxes[p].height, c.boxes[n].height)
+            c.boxes[p].depth = max(c.boxes[p].depth, c.boxes[n].depth)
+            c.boxes[p].italic = c.boxes[n].italic
+        } else {
+            kept += 1
+            ids[kept] = n
+        }
+    }
+    ids.truncate(kept + 1)
+}

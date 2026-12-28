@@ -1,0 +1,166 @@
+/// The command line: TeX in, HTML and MathML out. The options are those of KaTeX's own command.
+namespace command
+
+const HELP: str = """
+    hematex: TeX maths to HTML and MathML, the same bytes as KaTeX 0.19.4
+
+      hematex [options] < formula.tex > formula.html
+
+      -d, --display-mode            display style, on a line of its own
+      -F, --format <type>           htmlAndMathml (default), html or mathml
+          --leqno, --fleqn          equation numbers on the left, equations flush left
+      -t, --no-throw-on-error       draw mistakes in the error colour instead of failing
+      -c, --error-color <rrggbb>    that colour
+      -m, --macro <\\name:body>      define a macro (may be repeated)
+      -f, --macro-file <path>       the same from a file, one on each line
+      -b, --color-is-text-color     \\color takes the text as a second argument
+      -S, --strict                  refuse what LaTeX would refuse
+      -T, --trust                   allow \\href, \\url, \\includegraphics and \\html...
+      -s, --max-size <em>           limit for sizes in the input
+      -e, --max-expand <n>          limit for macro expansions (1000)
+          --min-rule-thickness <em>
+      -i, --input <path>            read a file instead of the standard input
+      -o, --output <path>           write a file instead of the standard output
+      -l, --lines                   many formulas, one on each line; so are the results
+      -0, --null                    many formulas, separated by NUL bytes; so are the results
+      -q, --quiet                   no warnings
+          --version, --help
+
+    """
+
+struct Usage { message: str }
+
+struct Job {
+    set: hematex.Settings = hematex.Settings {}
+    input: str = ""
+    output: str = ""
+    /// The byte between formulas, if there are many.
+    separator: Option<u8> = .None
+    quiet: bool = false
+    done: Option<str> = .None
+}
+
+fn number(s: str) -> f64 fails { Usage } {
+    std.num.parse_f64(s) catch { _ => fail Usage { message: "'$s' is not a number" } }
+}
+
+fn add_macro(mut set: hematex.Settings, line: str) {
+    let at = line.find(":") catch { NotFound { .. } => return }
+    set.macros.push(hematex.Macro { name: line[0..at].trim(), body: line[at + 1..].trim() })
+}
+
+fn parse_args(args: Vec<str>) -> Job needs { std.sys.Fs } fails { Usage, std.sys.IoError, std.Malformed } {
+    let job = Job {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name: str = args[i].clone()
+        let value: str = ""
+        if name is "-F" | "--format" | "-c" | "--error-color" | "-m" | "--macro" | "-f" | "--macro-file" | "-s" | "--max-size"
+            | "-e" | "--max-expand" | "--min-rule-thickness" | "-i" | "--input" | "-o" | "--output" {
+            i += 1
+            if i == args.len() { fail Usage { message: "$name needs a value" } }
+            value = args[i].clone()
+        }
+        match name {
+            "-d" | "--display-mode" => job.set.display = true
+            "-F" | "--format" => job.set.output = match value {
+                "htmlAndMathml" => .Both
+                "html" => .Html
+                "mathml" => .Mathml
+                _ => fail Usage { message: "unknown format '$value'" }
+            }
+            "--leqno" => job.set.leqno = true
+            "--fleqn" => job.set.fleqn = true
+            "-t" | "--no-throw-on-error" => job.set.throw_on_error = false
+            "-c" | "--error-color" => job.set.error_color = "#$value"
+            "-m" | "--macro" => add_macro(mut job.set, value)
+            "-f" | "--macro-file" => for line in std.sys.Fs.read_text(value)?.lines() { add_macro(mut job.set, line) }
+            "-b" | "--color-is-text-color" => job.set.color_is_text_color = true
+            "-S" | "--strict" => job.set.strict = .Error
+            "-T" | "--trust" => job.set.trust = true
+            "-s" | "--max-size" => job.set.max_size = hematex.max(0.0, number(value)?)
+            "-e" | "--max-expand" => job.set.max_expand = if value == "Infinity" { std.u64.MAX } else { number(value)?.to_u64() }
+            "--min-rule-thickness" => job.set.min_rule_thickness = hematex.max(0.0, number(value)?)
+            "-i" | "--input" => job.input = value
+            "-o" | "--output" => job.output = value
+            "-l" | "--lines" => job.separator = .Some('\n')
+            "-0" | "--null" => job.separator = .Some(0)
+            "-q" | "--quiet" => job.quiet = true
+            "--version" => job.done = .Some("0.1.0 (KaTeX 0.19.4)\n")
+            "-h" | "--help" => job.done = .Some(HELP.clone())
+            _ => fail Usage { message: "unknown option '$name'; see --help" }
+        }
+        i += 1
+    }
+    job
+}
+
+/// Renders one formula. A failure is a line that starts with `ParseError: `.
+fn one(mut r: hematex.Renderer, tex: str, quiet: bool, mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let ok = true
+    r.render_into(tex, mut out) catch { hematex.ParseError { message, .. } => {
+        out.push_str("ParseError: ")
+        out.push_str(message)
+        ok = false
+    } }
+    if !quiet { for w in r.warnings() { std.sys.Stdio.eprintln(w) } }
+    ok
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError, std.Malformed } {
+    let job = parse_args(std.os.args())?
+    if job.done is .Some(text) {
+        std.sys.Stdio.write_out(text)?
+        return 0
+    }
+    let text: str = if job.input.is_empty() { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(job.input)? }
+    let quiet = job.quiet
+    let separator = job.separator
+    let output = job.output.clone()
+    let r = hematex.Renderer.new(job.set.clone())
+    let out = std.bytes.Bytes.new()
+    let ok = true
+    if separator is .Some(sep) {
+        let from: u64 = 0
+        let b: [u8] = text
+        for i in 0..b.len() + 1 {
+            // The last separator only ends its formula.
+            if i == b.len() && from == i { break }
+            if i < b.len() && b[i] != sep { continue }
+            let tex: str = text[from..i].clone()
+            let _ = one(mut r, tex, quiet, mut out)
+            out.push_byte(sep)
+            from = i + 1
+            if output.is_empty() && out.len() > 262144 {
+                std.sys.Stdio.write_out(out.view_of())?
+                out.clear()
+            }
+        }
+    } else {
+        ok = one(mut r, text, quiet, mut out)
+        out.push_byte('\n')
+        if !ok {
+            std.sys.Stdio.eprintln(out.to_str()?.trim())
+            return 1
+        }
+    }
+    if output.is_empty() { std.sys.Stdio.write_out(out.view_of())? } else { std.sys.Fs.write(output, out.into_vec())? }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run() catch {
+        Usage { message } => {
+            std.sys.Stdio.eprintln("hematex: $message")
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("hematex: $path: $kind")
+            2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("hematex: the input is not UTF-8")
+            2
+        }
+    }
+}

@@ -1,0 +1,791 @@
+/// Turns nodes into MathML, for screen readers and for copying.
+namespace hematex
+
+@derive(Copy, Eq)
+pub enum MathKind { Element, Text, Space, Fragment }
+
+@derive(Copy)
+pub struct MathNode {
+    kind: MathKind
+    /// The element's name.
+    tag: u32 = 0
+    class: u32 = 0
+    attrs: u32 = 0
+    /// Children; for a text the names it is made of.
+    kids: List = List {}
+    /// Of a space, in em.
+    width: f64 = 0.0
+}
+
+priv fn Ctx.add_math(mut c: Ctx, n: MathNode) -> u32 {
+    c.math.push(n)
+    (c.math.len() - 1).to_u32()
+}
+
+priv fn Ctx.element(mut c: Ctx, tag: u32, kids: [u32]) -> u32 {
+    let l = c.list(kids)
+    c.add_math(MathNode { kind: .Element, tag, kids: l })
+}
+
+priv fn Ctx.text_node(mut c: Ctx, name: u32) -> u32 {
+    let l = c.list([name])
+    c.add_math(MathNode { kind: .Text, kids: l })
+}
+
+priv fn Ctx.math_fragment(mut c: Ctx, kids: [u32]) -> u32 {
+    let l = c.list(kids)
+    c.add_math(MathNode { kind: .Fragment, kids: l })
+}
+
+priv fn Ctx.set_math(mut c: Ctx, id: u32, key: u32, value: Value) {
+    let head = c.math[id].attrs
+    c.set_prop(mut head, key, value)
+    c.math[id].attrs = head
+}
+
+priv fn Ctx.named(mut c: Ctx, id: u32, key: u32, value: u32) { c.set_math(id, key, .Name(value)) }
+
+/// The character for a symbol as a text node.
+priv fn Ctx.math_text(mut c: Ctx, name: u32, mode: Mode, o: Options) -> u32 {
+    let typewriter = (name is S_dash2 | S_dash3 | S_tick2 | S_quote2) && (o.family == S_texttt || o.font == S_mathtt)
+    let shown = if typewriter || c.names.unit(name) == 0xd835 { name } else { drawn(name, mode) }
+    c.text_node(shown)
+}
+
+priv fn Ctx.math_row(mut c: Ctx, kids: [u32]) -> u32 {
+    if kids.len() == 1 && c.math[kids[0]].kind != .Fragment { kids[0] } else { c.element(S_mrow, kids) }
+}
+
+/// The mathvariant of a symbol, 0 for the default.
+priv fn Ctx.variant(c: Ctx, n: Node, o: Options) -> u32 {
+    if n.mode == .Text {
+        let bold = o.weight == S_textbf
+        let italic = o.shape == S_textit
+        if o.family == S_texttt { return S_monospace }
+        if o.family == S_textsf {
+            return if bold && italic { S_sans_serif_bold_italic } else if italic { S_sans_serif_italic } else if bold { S_bold_sans_serif } else { S_sans_serif }
+        }
+        if bold && italic { return S_bold_italic }
+        if italic { return S_italic }
+        if bold { return S_bold }
+    }
+    match o.font {
+        0 | S_mathnormal => 0
+        S_mathit => S_italic
+        S_boldsymbol => if n.kind == .Textord { S_bold } else { S_bold_italic }
+        S_mathbf => S_bold
+        S_mathbb => S_double_struck
+        S_mathsfit => S_sans_serif_italic
+        S_mathfrak => S_fraktur
+        S_mathscr | S_mathcal => S_script
+        S_mathsf => S_sans_serif
+        S_mathtt => S_monospace
+        _ => {
+            if n.name == C_imath || n.name == C_jmath { return 0 }
+            let f = math_font(o.font)
+            if c.metric_of(n.name, f.0, n.mode).is_some() { f.1 } else { 0 }
+        }
+    }
+}
+
+priv fn Ctx.is_text(c: Ctx, id: u32, name: u32) -> bool {
+    let n = c.math[id]
+    n.kind == .Text && n.kids.len == 1 && c.at(n.kids, 0) == name
+}
+
+/// A point or a comma that belongs to a number.
+priv fn Ctx.is_number_sign(c: Ctx, id: u32) -> bool {
+    let n = c.math[id]
+    if n.kids.len != 1 { return false }
+    let kid = c.at(n.kids, 0)
+    if n.tag == S_mi { return c.is_text(kid, '.') }
+    n.tag == S_mo && c.prop_name(n.attrs, S_separator) == S_true && c.prop_name(n.attrs, S_lspace) == S_em0
+        && c.prop_name(n.attrs, S_rspace) == S_em0 && c.is_text(kid, ',')
+}
+
+/// Moves the children of `from` before (or after) those of `to`.
+priv fn Ctx.merge(mut c: Ctx, to: u32, from: u32, before: bool) {
+    let a = c.math[to].kids
+    let b = c.math[from].kids
+    for i in 0..b.len {
+        let kid = c.at(b, i)
+        c.insert(mut a, if before { i } else { a.len }, kid)
+    }
+    c.math[to].kids = a
+}
+
+priv fn Ctx.math_expression(mut c: Ctx, nodes: List, o: Options, group: bool) -> Vec<u32> fails { ParseError } {
+    let out: Vec<u32> = Vec.with_capacity(nodes.len.to_u64())
+    if nodes.len == 1 {
+        let id = c.build_math(c.at(nodes, 0), o)?
+        if group && c.math[id].kind == .Element && c.math[id].tag == S_mo {
+            // An operator alone in braces has no space around it.
+            c.named(id, S_lspace, S_em0)
+            c.named(id, S_rspace, S_em0)
+        }
+        out.push(id)
+        return out
+    }
+    let last: u32 = 0
+    for i in 0..nodes.len {
+        let id = c.build_math(c.at(nodes, i), o)?
+        if last != 0 && c.math[id].kind == .Element && c.math[last].kind == .Element {
+            let n = c.math[id]
+            let p = c.math[last]
+            if n.tag == S_mtext && p.tag == S_mtext && c.prop_name(n.attrs, S_mathvariant) == c.prop_name(p.attrs, S_mathvariant) {
+                c.merge(last, id, false)
+                continue
+            }
+            if p.tag == S_mn && (n.tag == S_mn || c.is_number_sign(id)) {
+                c.merge(last, id, false)
+                continue
+            }
+            if n.tag == S_mn && c.is_number_sign(last) {
+                c.merge(id, last, true)
+                out.truncate(out.len() - 1)
+            } else if (n.tag == S_msup || n.tag == S_msub) && n.kids.len > 0 && (p.tag == S_mn || c.is_number_sign(last)) {
+                let base = c.at(n.kids, 0)
+                if c.math[base].kind == .Element && c.math[base].tag == S_mn {
+                    c.merge(base, last, true)
+                    out.truncate(out.len() - 1)
+                }
+            } else if p.tag == S_mi && p.kids.len == 1 && c.is_text(c.at(p.kids, 0), S_not_overlay) && (n.tag is S_mo | S_mi | S_mn) {
+                let kid = c.at(n.kids, 0)
+                if n.kids.len > 0 && c.math[kid].kind == .Text { if c.strike(kid) { out.truncate(out.len() - 1) } }
+            }
+        }
+        out.push(id)
+        last = id
+    }
+    out
+}
+
+/// \not: the overlay goes after the first character.
+priv fn Ctx.strike(mut c: Ctx, id: u32) -> bool {
+    let text = c.math[id].kids
+    if text.len == 0 || c.at(text, 0) == 0 { return false }
+    let first = c.s(c.at(text, 0))
+    let len = char_at(first, 0).len
+    c.pool[text.start] = c.name("${first[0..len]}\u{338}${first[len..]}")
+    true
+}
+
+priv fn Ctx.math_expression_row(mut c: Ctx, nodes: List, o: Options, group: bool) -> u32 fails { ParseError } {
+    let kids = c.math_expression(nodes, o, group)?
+    c.math_row(kids)
+}
+
+pub fn Ctx.build_math(mut c: Ctx, node: u32, o: Options) -> u32 fails { ParseError } {
+    if node == 0 { return c.element(S_mrow, []) }
+    c.enter()?
+    let id = c.build_math_node(node, o)?
+    c.depth -= 1
+    id
+}
+
+priv fn Ctx.stretchy_operator(mut c: Ctx, label: u32) -> u32 {
+    let t = c.text_node(stretchy_character(label))
+    let id = c.element(S_mo, [t])
+    c.named(id, S_stretchy, S_true)
+    id
+}
+
+priv fn Ctx.fence_operator(mut c: Ctx, delim: u32, mode: Mode, o: Options) -> u32 {
+    let t = c.math_text(delim, mode, Options { style: STYLE_TEXT })
+    let id = c.element(S_mo, [t])
+    c.named(id, S_fence, S_true)
+    id
+}
+
+priv fn Ctx.padded(mut c: Ctx, kids: [u32]) -> u32 {
+    let p = c.element(S_mpadded, kids)
+    c.named(p, S_width, S_em_p06)
+    c.named(p, S_lspace, S_em_03)
+    p
+}
+
+/// `\sin` and U+2061, which says that it applies to what follows.
+priv fn Ctx.apply(mut c: Ctx, id: u32, in_script: bool) -> u32 {
+    let t = c.text_node(S_apply)
+    let mo = c.element(S_mo, [t])
+    if in_script { c.element(S_mrow, [id, mo]) } else { c.math_fragment([id, mo]) }
+}
+
+priv fn Ctx.build_math_node(mut c: Ctx, node: u32, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    match n.kind {
+        .Mathord => {
+            let t = c.math_text(n.name, n.mode, o)
+            let id = c.element(S_mi, [t])
+            let v = c.variant(n, o)
+            if v != 0 && v != S_italic { c.named(id, S_mathvariant, v) }
+            id
+        }
+        .Textord => {
+            let t = c.math_text(n.name, n.mode, o)
+            let v = c.variant(n, o)
+            let digit = false
+            for b in c.names.text(n.name) { if is_digit(b) { digit = true } }
+            let tag = if n.mode == .Text { S_mtext } else if digit { S_mn } else if n.name == C_prime { S_mo } else { S_mi }
+            let id = c.element(tag, [t])
+            if v == 0 { v = S_normal }
+            let usual = if tag == S_mi { S_italic } else if tag == S_mo { 0 } else { S_normal }
+            if v != usual { c.named(id, S_mathvariant, v) }
+            id
+        }
+        .Atom => {
+            let t = c.math_text(n.name, n.mode, Options { style: STYLE_TEXT })
+            let id = c.element(S_mo, [t])
+            match n.level.to_u32() {
+                G_BIN => if c.variant(n, o) == S_bold_italic { c.named(id, S_mathvariant, S_bold_italic) }
+                G_PUNCT => c.named(id, S_separator, S_true)
+                G_OPEN | G_CLOSE => c.named(id, S_stretchy, S_false)
+                _ => {}
+            }
+            id
+        }
+        .Spacing => match n.name {
+            ' ' | '~' | C_space | C_space_word | C_nobreakspace => {
+                let t = c.text_node(S_nbsp)
+                c.element(S_mtext, [t])
+            }
+            C_nobreak | C_allowbreak => c.element(S_mspace, [])
+            _ => fail c.plain_error("Unknown type of space \"${c.s(n.name)}\"")
+        }
+        .Ordgroup => c.math_expression_row(n.body, o, true)?
+        .Supsub => c.build_math_scripts(n, o)?
+        .Color => {
+            let kids = c.math_expression(n.body, Options { color: n.name, ..o }, false)?
+            let id = c.element(S_mstyle, kids)
+            c.named(id, S_mathcolor, n.name)
+            id
+        }
+        .Text => c.math_expression_row(n.body, text_options(n.name, o), false)?
+        .Styling => {
+            let new = o.having_style(n.level)
+            if n.x { new = new.with_font(0) }
+            let kids = c.math_expression(n.body, new, false)?
+            let id = c.element(S_mstyle, kids)
+            c.named(id, S_scriptlevel, if n.level == STYLE_SCRIPT { '1' } else if n.level == STYLE_SCRIPTSCRIPT { '2' } else { '0' })
+            c.named(id, S_displaystyle, if n.level == STYLE_DISPLAY { S_true } else { S_false })
+            id
+        }
+        .Sizing => {
+            let new = o.having_size(n.level)
+            let kids = c.math_expression(n.body, new, false)?
+            let id = c.element(S_mstyle, kids)
+            c.set_math(id, S_mathsize, .Em(new.factor()))
+            id
+        }
+        .Font => c.build_math(n.a, o.with_font(n.name))?
+        .Genfrac => {
+            let a = c.build_math(n.a, o)?
+            let b = c.build_math(n.b, o)?
+            let id = c.element(S_mfrac, [a, b])
+            if !n.y { c.named(id, S_linethickness, S_px0) } else if n.c != 0 { c.set_math(id, S_linethickness, .Em(c.length(n.c, o))) }
+            if n.name == 0 && n.name2 == 0 { return id }
+            let row: Vec<u32> = []
+            if n.name != 0 { row.push(c.bare_fence(n.name)) }
+            row.push(id)
+            if n.name2 != 0 { row.push(c.bare_fence(n.name2)) }
+            c.math_row(row)
+        }
+        .Sqrt => {
+            let body = c.build_math(n.a, o)?
+            if n.b == 0 { return c.element(S_msqrt, [body]) }
+            let index = c.build_math(n.b, o)?
+            c.element(S_mroot, [body, index])
+        }
+        .Leftright => {
+            let kids = c.math_expression(n.body, o, false)?
+            let row: Vec<u32> = []
+            if n.name != '.' { row.push(c.fence_operator(n.name, n.mode, o)) }
+            for k in kids { row.push(k) }
+            if n.name2 != '.' {
+                let right = c.fence_operator(n.name2, n.mode, o)
+                if n.name3 != 0 { c.named(right, S_mathcolor, n.name3) }
+                row.push(right)
+            }
+            c.math_row(row)
+        }
+        .Middle => {
+            let bar = n.name == C_vert || n.name == '|'
+            let id = c.fence_operator(if bar { '|' } else { n.name }, if bar { .Text } else { n.mode }, o)
+            c.named(id, S_lspace, S_em_005)
+            c.named(id, S_rspace, S_em_005)
+            id
+        }
+        .Delimsizing => {
+            let id = if n.name == '.' { c.element(S_mo, []) } else {
+                let t = c.math_text(n.name, n.mode, Options { style: STYLE_TEXT })
+                c.element(S_mo, [t])
+            }
+            c.named(id, S_fence, if n.name2 == S_mopen || n.name2 == S_mclose { S_true } else { S_false })
+            c.named(id, S_stretchy, S_true)
+            c.set_math(id, S_minsize, .Em(delimiter_height(n.level)))
+            c.set_math(id, S_maxsize, .Em(delimiter_height(n.level)))
+            id
+        }
+        .Mclass => {
+            let kids = c.math_expression(n.body, o, false)?
+            if n.name == S_minner { return c.element(S_mpadded, kids) }
+            let tag = if n.name == S_mord { S_mi } else { S_mo }
+            let id: u32 = 0
+            if n.x {
+                id = kids[0]
+                c.math[id].tag = tag
+            } else {
+                id = c.element(tag, kids)
+            }
+            match n.name {
+                S_mbin => {
+                    c.named(id, S_lspace, S_em_022)
+                    c.named(id, S_rspace, S_em_022)
+                }
+                S_mpunct => {
+                    c.named(id, S_lspace, S_em0)
+                    c.named(id, S_rspace, S_em_017)
+                }
+                S_mopen | S_mclose => {
+                    c.named(id, S_lspace, S_em0)
+                    c.named(id, S_rspace, S_em0)
+                }
+                _ => {}
+            }
+            id
+        }
+        .Pmb => {
+            let kids = c.math_expression(n.body, o, false)?
+            let id = c.element(S_mstyle, kids)
+            c.named(id, S_style, S_shadow_css)
+            id
+        }
+        .Op => {
+            if n.z {
+                let t = c.math_text(n.name, n.mode, Options { style: STYLE_TEXT })
+                let id = c.element(S_mo, [t])
+                if n.name == C_smallint { c.named(id, S_largeop, S_false) }
+                return id
+            }
+            if n.name == 0 {
+                let kids = c.math_expression(n.body, o, false)?
+                return c.element(S_mo, kids)
+            }
+            let word = c.name(c.s(n.name)[1..])
+            let t = c.text_node(word)
+            let id = c.element(S_mi, [t])
+            c.apply(id, n.level == 1)
+        }
+        .Operatorname => c.build_math_operator_name(n, o)?
+        .Accent => {
+            let mark = if n.x { c.stretchy_operator(n.name) } else {
+                let t = c.math_text(n.name, n.mode, Options { style: STYLE_TEXT })
+                c.element(S_mo, [t])
+            }
+            let base = c.build_math(n.a, o)?
+            let id = c.element(S_mover, [base, mark])
+            c.named(id, S_accent, S_true)
+            id
+        }
+        .AccentUnder => {
+            let mark = c.stretchy_operator(n.name)
+            let base = c.build_math(n.a, o)?
+            let id = c.element(S_munder, [base, mark])
+            c.named(id, S_accentunder, S_true)
+            id
+        }
+        .XArrow => {
+            let arrow = c.stretchy_operator(n.name)
+            c.named(arrow, S_minsize, S_em_30)
+            let upper = if n.a == 0 { c.padded([]) } else {
+                let body = c.build_math(n.a, o)?
+                c.padded([body])
+            }
+            if n.b == 0 { return c.element(S_mover, [arrow, upper]) }
+            let lower = c.build_math(n.b, o)?
+            lower = c.padded([lower])
+            c.element(S_munderover, [arrow, lower, upper])
+        }
+        .HorizBrace => {
+            let mark = c.stretchy_operator(n.name)
+            let base = c.build_math(n.a, o)?
+            c.element(if n.x { S_mover } else { S_munder }, [base, mark])
+        }
+        .Array => c.build_math_array(n, o)?
+        .Kern => c.add_math(MathNode { kind: .Space, width: c.length(n.a, o) })
+        .Cr => {
+            let id = c.element(S_mspace, [])
+            if n.x {
+                c.named(id, S_linebreak, S_newline)
+                if n.a != 0 { c.set_math(id, S_height, .Em(c.length(n.a, o))) }
+            }
+            id
+        }
+        .Lap => {
+            let body = c.build_math(n.a, o)?
+            let id = c.element(S_mpadded, [body])
+            if n.name != S_rlap { c.named(id, S_lspace, if n.name == S_llap { S_m1width } else { S_m05width }) }
+            c.named(id, S_width, S_px0)
+            id
+        }
+        .Mathchoice => c.math_expression_row(c.items(c.at(n.body, (o.style >> 1).to_u32())), o, false)?
+        .Htmlmathml => c.math_expression_row(c.items(n.b), o, false)?
+        .Phantom => {
+            let kids = c.math_expression(n.body, o, false)?
+            c.element(S_mphantom, kids)
+        }
+        .Vphantom => {
+            let kids = c.math_expression(c.items(n.a), o, false)?
+            let inner = c.element(S_mphantom, kids)
+            let id = c.element(S_mpadded, [inner])
+            c.named(id, S_width, S_px0)
+            id
+        }
+        .Hbox => {
+            let kids = c.math_expression(n.body, o.with_font(0), false)?
+            c.element(S_mrow, kids)
+        }
+        .Overline | .Underline => {
+            let t = c.text_node(S_overline_char)
+            let mark = c.element(S_mo, [t])
+            c.named(mark, S_stretchy, S_true)
+            let base = c.build_math(n.a, o)?
+            let over = n.kind == .Overline
+            let id = c.element(if over { S_mover } else { S_munder }, [base, mark])
+            c.named(id, if over { S_accent } else { S_accentunder }, S_true)
+            id
+        }
+        .Raisebox => {
+            let body = c.build_math(n.b, o)?
+            let id = c.element(S_mpadded, [body])
+            let dy = std.bytes.Bytes.new()
+            push_number(mut dy, c.sizes[n.a].number)
+            dy.push_str(unit_text(c.sizes[n.a].unit))
+            c.named(id, S_voffset, c.names.intern(dy.view_of()))
+            id
+        }
+        .Vcenter => {
+            let body = c.build_math(n.a, o)?
+            let inner = c.element(S_mpadded, [body])
+            c.math[inner].class = S_vcenter
+            c.element(S_mrow, [inner])
+        }
+        .Reflectbox => c.build_math(n.a, o)?
+        .Rule => {
+            let shift = if n.a != 0 { c.length(n.a, o) } else { 0.0 }
+            let rule = c.element(S_mspace, [])
+            c.named(rule, S_mathbackground, if o.color != 0 { o.paint() } else { S_black })
+            c.set_math(rule, S_width, .Em(c.length(n.b, o)))
+            c.set_math(rule, S_height, .Em(c.length(n.c, o)))
+            let id = c.element(S_mpadded, [rule])
+            c.set_math(id, S_height, .Em(shift))
+            if shift < 0.0 { c.set_math(id, S_depth, .Em(0.0 - shift)) }
+            c.set_math(id, S_voffset, .Em(shift))
+            id
+        }
+        .Smash => {
+            let body = c.build_math(n.a, o)?
+            let id = c.element(S_mpadded, [body])
+            if n.x { c.named(id, S_height, S_px0) }
+            if n.y { c.named(id, S_depth, S_px0) }
+            id
+        }
+        .Enclose => c.build_math_enclosed(n, o)?
+        .Verb => {
+            let text: str = c.s(n.name)
+            let shown = c.name(text.replace(" ", if n.x { "\u{2423}" } else { "\u{a0}" }))
+            let t = c.text_node(shown)
+            let id = c.element(S_mtext, [t])
+            c.named(id, S_mathvariant, S_monospace)
+            id
+        }
+        .Href => {
+            let id = c.math_expression_row(n.body, o, false)?
+            if c.math[id].kind != .Element { id = c.element(S_mrow, [id]) }
+            c.named(id, S_href, n.name)
+            id
+        }
+        .Html => c.math_expression_row(n.body, o, false)?
+        .Includegraphics => {
+            let id = c.element(S_mglyph, [])
+            c.named(id, S_alt, n.name2)
+            let height = c.length(n.a, o)
+            let depth: f64 = 0.0
+            if c.sizes[n.c].number > 0.0 {
+                depth = c.length(n.c, o) - height
+                c.set_math(id, S_valign, .Em(0.0 - depth))
+            }
+            c.set_math(id, S_height, .Em(height + depth))
+            if c.sizes[n.b].number > 0.0 { c.set_math(id, S_width, .Em(c.length(n.b, o))) }
+            c.named(id, S_src, n.name)
+            id
+        }
+        .Cdlabel => {
+            let body = c.build_math(n.a, o)?
+            let row = c.element(S_mrow, [body])
+            let inner = c.element(S_mpadded, [row])
+            c.named(inner, S_width, '0')
+            if n.x { c.named(inner, S_lspace, S_m1width) }
+            c.named(inner, S_voffset, S_em_07)
+            let id = c.element(S_mstyle, [inner])
+            c.named(id, S_displaystyle, S_false)
+            c.named(id, S_scriptlevel, '1')
+            id
+        }
+        .Cdlabelparent => {
+            let body = c.build_math(n.a, o)?
+            c.element(S_mrow, [body])
+        }
+        .Tag => {
+            let left = c.element(S_mtd, [])
+            c.named(left, S_width, S_pct50)
+            let body = c.math_expression_row(n.body, o, false)?
+            let middle = c.element(S_mtd, [body])
+            let right = c.element(S_mtd, [])
+            c.named(right, S_width, S_pct50)
+            let tag = c.math_expression_row(c.nodes[n.a].body, o, false)?
+            let last = c.element(S_mtd, [tag])
+            let row = c.element(S_mtr, [left, middle, right, last])
+            let id = c.element(S_mtable, [row])
+            c.named(id, S_width, S_pct100)
+            id
+        }
+        k => fail c.plain_error("Got group of unknown type: '${k.text()}'")
+    }
+}
+
+/// The delimiter of a fraction, without its backslash.
+priv fn Ctx.bare_fence(mut c: Ctx, delim: u32) -> u32 {
+    let name = c.name(c.s(delim).replace("\\", ""))
+    let t = c.text_node(name)
+    let id = c.element(S_mo, [t])
+    c.named(id, S_fence, S_true)
+    id
+}
+
+priv fn Ctx.build_math_scripts(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let brace = false
+    let over = false
+    let limits = false
+    let always = false
+    if n.a != 0 {
+        let b = c.nodes[n.a]
+        if b.kind == .HorizBrace && (n.b != 0) == b.x {
+            brace = true
+            over = b.x
+        }
+        if b.kind == .Op || b.kind == .Operatorname { c.nodes[n.a].level = 1 }
+        let display = o.style == STYLE_DISPLAY
+        if b.kind == .Op && b.x {
+            limits = display || b.y
+            always = !display
+        }
+        if b.kind == .Operatorname && b.y { limits = display || b.x }
+    }
+    let kids: Vec<u32> = []
+    kids.push(c.build_math(n.a, o)?)
+    if n.c != 0 { kids.push(c.build_math(n.c, o)?) }
+    if n.b != 0 { kids.push(c.build_math(n.b, o)?) }
+    let tag = if brace { if over { S_mover } else { S_munder } }
+        else if n.c == 0 { if limits { S_mover } else { S_msup } }
+        else if n.b == 0 { if limits { S_munder } else { S_msub } }
+        else if limits && !always { S_munderover } else { S_msubsup }
+    c.element(tag, kids)
+}
+
+priv fn Ctx.build_math_operator_name(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let kids = c.math_expression(n.body, o.with_font(S_mathrm), false)?
+    let plain = true
+    for id in kids {
+        let k = c.math[id]
+        if k.kind == .Space { continue }
+        if k.kind != .Element {
+            plain = false
+            continue
+        }
+        match k.tag {
+            S_mi | S_mn | S_mspace | S_mtext => {}
+            S_mo => {
+                let one = if k.kids.len == 1 { c.at(k.kids, 0) } else { 0 }
+                if one != 0 && c.math[one].kind == .Text { c.plain_signs(c.math[one].kids) } else { plain = false }
+            }
+            _ => plain = false
+        }
+    }
+    let id: u32 = 0
+    if plain {
+        let word = std.bytes.Bytes.new()
+        for k in kids { c.push_math_text(k, mut word) }
+        let t = c.text_node(c.names.intern(word.view_of()))
+        id = c.element(S_mi, [t])
+    } else {
+        id = c.element(S_mi, kids)
+    }
+    c.named(id, S_mathvariant, S_normal)
+    c.apply(id, n.level == 1)
+}
+
+priv fn Ctx.push_math_text(c: Ctx, id: u32, mut out: std.bytes.Bytes) {
+    let n = c.math[id]
+    match n.kind {
+        .Text => for i in 0..n.kids.len { out.push_bytes(c.names.text(c.at(n.kids, i))) }
+        .Space => {
+            let s = space_text(n.width)
+            out.push_str(if s.is_empty() { " " } else { s })
+        }
+        _ => for i in 0..n.kids.len { c.push_math_text(c.at(n.kids, i), mut out) }
+    }
+}
+
+/// The Unicode spaces for the widths that have one.
+pub fn space_text(w: f64) -> str {
+    if w >= 0.05555 && w <= 0.05556 { "\u{200a}" }
+    else if w >= 0.1666 && w <= 0.1667 { "\u{2009}" }
+    else if w >= 0.2222 && w <= 0.2223 { "\u{2005}" }
+    else if w >= 0.2777 && w <= 0.2778 { "\u{2005}\u{200a}" }
+    else if w >= -0.05556 && w <= -0.05555 { "\u{200a}\u{2063}" }
+    else if w >= -0.1667 && w <= -0.1666 { "\u{2009}\u{2063}" }
+    else if w >= -0.2223 && w <= -0.2222 { "\u{205f}\u{2063}" }
+    else if w >= -0.2778 && w <= -0.2777 { "\u{2005}\u{2063}" }
+    else { "" }
+}
+
+priv fn Ctx.build_math_enclosed(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let colored = n.name == C_colorbox || n.name == C_fcolorbox
+    let body = c.build_math(n.a, o)?
+    let id = c.element(if colored { S_mpadded } else { S_menclose }, [body])
+    if colored {
+        c.named(id, S_width, S_sp6)
+        c.named(id, S_height, S_sp6)
+        c.named(id, S_lspace, S_sp3)
+        c.named(id, S_voffset, S_sp3)
+        if n.name == C_fcolorbox {
+            let css = std.bytes.Bytes.new()
+            css.push_str("border: ")
+            push_em(mut css, max(0.04, c.set.min_rule_thickness))
+            css.push_str(" solid ")
+            css.push_bytes(c.names.text(n.name3))
+            c.named(id, S_style, c.names.intern(css.view_of()))
+        }
+        c.named(id, S_mathbackground, n.name2)
+        return id
+    }
+    c.named(id, S_notation, match n.name {
+        C_cancel => S_updiagonalstrike
+        C_bcancel => S_downdiagonalstrike
+        C_xcancel => S_two_strikes
+        C_phase => S_phasorangle
+        C_sout => S_horizontalstrike
+        C_fbox => S_box
+        _ => S_actuarial
+    })
+    id
+}
+
+priv fn Ctx.build_math_array(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let k = n.a
+    let glue = c.element(S_mtd, [])
+    c.math[glue].class = S_mtr_glue
+    let number = c.element(S_mtd, [])
+    c.math[number].class = S_mml_eqn_num
+    let rows: Vec<u32> = []
+    for r in 0..c.arrays[k].rows.len() {
+        let row = c.arrays[k].rows[r]
+        let cells: Vec<u32> = []
+        let tagged = r < c.arrays[k].tags.len() && !(c.arrays[k].tags[r] is .None)
+        let leqno = c.arrays[k].leqno
+        if tagged {
+            if leqno { cells.push(number) }
+            cells.push(glue)
+        }
+        for i in 0..row.len {
+            let body = c.build_math(c.at(row, i), o)?
+            cells.push(c.element(S_mtd, [body]))
+        }
+        if tagged {
+            cells.push(glue)
+            if !leqno { cells.push(number) }
+        }
+        rows.push(c.element(S_mtr, cells))
+    }
+    let table = c.element(S_mtable, rows)
+    let stretch = c.arrays[k].stretch
+    let row_gap = if stretch == 0.5 { 0.1 } else { 0.16 + stretch - 1.0 + (if c.arrays[k].jot { 0.09 } else { 0.0 }) }
+    c.set_math(table, S_rowspacing, .Em(row_gap))
+    let enclose: str = ""
+    let cols = c.arrays[k].cols.clone()
+    if cols.len() > 0 {
+        let align: str = ""
+        let rules: str = ""
+        let after_column = false
+        let from: u64 = 0
+        let to = cols.len()
+        if cols[0].rule != 0 {
+            enclose.push("top ")
+            from = 1
+        }
+        if cols[to - 1].rule != 0 {
+            enclose.push("bottom ")
+            to -= 1
+        }
+        let i = from
+        while i < to {
+            let col = cols[i]
+            if col.rule == 0 {
+                align.push(if col.align == 'l' { "left " } else if col.align == 'r' { "right " } else { "center " })
+                if after_column { rules.push("none ") }
+                after_column = true
+            } else if after_column {
+                rules.push(if col.rule == '|' { "solid " } else { "dashed " })
+                after_column = false
+            }
+            i += 1
+        }
+        c.named(table, S_columnalign, c.name(align.trim()))
+        if rules.contains("s") || rules.contains("d") { c.named(table, S_columnlines, c.name(rules.trim())) }
+    }
+    match c.arrays[k].separation {
+        .Align => {
+            let s: str = ""
+            for i in 1..cols.len() { s.push(if i % 2 == 1 { "0em " } else { "1em " }) }
+            c.named(table, S_columnspacing, c.name(s.trim()))
+        }
+        .Alignat | .Gather => c.named(table, S_columnspacing, S_em0)
+        .Small => c.named(table, S_columnspacing, S_em_02778)
+        .Diagram => c.named(table, S_columnspacing, S_em_05)
+        .Usual => c.named(table, S_columnspacing, S_em_1)
+    }
+    let last = c.arrays[k].lines.len() - 1
+    if c.arrays[k].lines[0].len > 0 { enclose.push("left ") }
+    if c.arrays[k].lines[last].len > 0 { enclose.push("right ") }
+    let rules: str = ""
+    for i in 1..last {
+        let l = c.arrays[k].lines[i]
+        rules.push(if l.len == 0 { "none " } else if c.at(l, 0) == 1 { "dashed " } else { "solid " })
+    }
+    if rules.contains("s") || rules.contains("d") { c.named(table, S_rowlines, c.name(rules.trim())) }
+    if !enclose.is_empty() {
+        table = c.element(S_menclose, [table])
+        c.named(table, S_notation, c.name(enclose.trim()))
+    }
+    if stretch < 1.0 {
+        table = c.element(S_mstyle, [table])
+        c.named(table, S_scriptlevel, '1')
+    }
+    table
+}
+
+/// The whole formula, with its source as an annotation.
+pub fn Ctx.build_math_page(mut c: Ctx, tree: List, o: Options) -> u32 fails { ParseError } {
+    let kids = c.math_expression(tree, o, false)?
+    let one = if kids.len() == 1 { c.math[kids[0]] } else { c.math[0] }
+    let row = if one.kind == .Element && (one.tag == S_mrow || one.tag == S_mtable) { kids[0] } else { c.element(S_mrow, kids) }
+    let source = c.text_node(c.names.intern(c.src))
+    let note = c.element(S_annotation, [source])
+    c.named(note, S_encoding, S_x_tex)
+    let semantics = c.element(S_semantics, [row, note])
+    let id = c.element(S_math, [semantics])
+    c.named(id, S_xmlns, S_mathml_ns)
+    if c.set.display { c.named(id, S_display, S_block) }
+    id
+}

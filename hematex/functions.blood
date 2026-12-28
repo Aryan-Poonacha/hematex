@@ -1,0 +1,739 @@
+/// What each command does with its arguments. The comment above a branch says which fields of the
+/// node it fills; html.blood and mathml.blood read them.
+namespace hematex
+
+@derive(Copy)
+pub struct Args {
+    v: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    opt: u32 = 0
+}
+
+/// The one node in a group of one, otherwise the group itself.
+pub fn Ctx.unwrap_group(c: Ctx, id: u32) -> u32 {
+    let n = c.nodes[id]
+    if n.kind == .Ordgroup && n.body.len == 1 { c.at(n.body, 0) } else { id }
+}
+
+/// The nodes of a group; anything else as a list of one.
+pub fn Ctx.items(mut c: Ctx, id: u32) -> List {
+    let n = c.nodes[id]
+    if n.kind == .Ordgroup { n.body } else { c.list([id]) }
+}
+
+pub fn Ctx.base_of(c: Ctx, id: u32) -> u32 {
+    let at = id
+    loop {
+        let n = c.nodes[at]
+        if (n.kind == .Ordgroup || n.kind == .Color) && n.body.len == 1 {
+            at = c.at(n.body, 0)
+        } else if n.kind == .Font {
+            at = n.a
+        } else {
+            break at
+        }
+    }
+}
+
+pub fn Ctx.is_character_box(c: Ctx, id: u32) -> bool { c.nodes[c.base_of(id)].kind is .Mathord | .Textord | .Atom }
+
+priv fn Ctx.binrel_class(c: Ctx, id: u32) -> u32 {
+    let n = c.nodes[id]
+    if n.kind == .Ordgroup && n.body.len > 0 { n = c.nodes[c.at(n.body, 0)] }
+    if n.kind == .Atom && n.level.to_u32() == G_BIN { S_mbin }
+    else if n.kind == .Atom && n.level.to_u32() == G_REL { S_mrel }
+    else { S_mord }
+}
+
+/// The text of a group that may hold only characters.
+pub fn Ctx.characters(c: Ctx, id: u32, message: str, spaces: bool) -> str fails { ParseError } {
+    let l = c.nodes[id].body
+    let s: str = ""
+    for i in 0..l.len {
+        let n = c.nodes[c.at(l, i)]
+        if n.kind == .Textord || (spaces && n.kind == .Spacing && n.name == ' ') {
+            s.push(c.s(n.name))
+        } else {
+            fail c.error(message, c.nodes[id].loc)
+        }
+    }
+    s
+}
+
+pub fn Ctx.expected(c: Ctx, want: Kind, id: u32) -> ParseError {
+    let got = if id == 0 { "null" } else { "node of type ${c.nodes[id].kind.text()}" }
+    internal("Expected node of type ${want.text()}, but got $got")
+}
+
+priv fn is_delimiter(name: u32) -> bool {
+    match name {
+        '(' | ')' | '[' | ']' | '<' | '>' | '/' | '|' | '.' => true
+        C_lparen | C_rparen | C_lbrack | C_rbrack | C_lbrace2 | C_rbrace2 | C_lbrace | C_rbrace => true
+        C_lfloor | C_rfloor | C_lceil | C_rceil | C_langle | C_rangle | C_lt | C_gt => true
+        S_lfloor_char | S_rfloor_char | S_lceil_char | S_rceil_char | S_langle_char | S_rangle_char => true
+        C_lvert | C_rvert | C_lVert | C_rVert | C_lgroup | C_rgroup | S_lgroup_char | S_rgroup_char => true
+        C_lmoustache | C_rmoustache | S_lmoustache_char | S_rmoustache_char => true
+        C_backslash | C_vert | C_bar2 | C_Vert => true
+        C_uparrow | C_Uparrow | C_downarrow | C_Downarrow | C_updownarrow | C_Updownarrow => true
+        _ => false
+    }
+}
+
+priv fn Ctx.delimiter(c: Ctx, id: u32, command: u32) -> u32 fails { ParseError } {
+    let n = c.nodes[id]
+    if !n.kind.is_symbol() { fail c.error("Invalid delimiter type '${n.kind.text()}'", n.loc) }
+    if !is_delimiter(n.name) { fail c.error("Invalid delimiter '${c.s(n.name)}' after '${c.s(command)}'", n.loc) }
+    n.name
+}
+
+priv fn delimiter_size(name: u32) -> (u8, u32) {
+    match name {
+        C_bigl => (1, S_mopen)
+        C_Bigl => (2, S_mopen)
+        C_biggl => (3, S_mopen)
+        C_Biggl => (4, S_mopen)
+        C_bigr => (1, S_mclose)
+        C_Bigr => (2, S_mclose)
+        C_biggr => (3, S_mclose)
+        C_Biggr => (4, S_mclose)
+        C_bigm => (1, S_mrel)
+        C_Bigm => (2, S_mrel)
+        C_biggm => (3, S_mrel)
+        C_Biggm => (4, S_mrel)
+        C_big => (1, S_mord)
+        C_Big => (2, S_mord)
+        C_bigg => (3, S_mord)
+        _ => (4, S_mord)
+    }
+}
+
+/// The command for a big operator written as a character.
+priv fn operator_name(name: u32) -> u32 {
+    match name {
+        S_prod_char => C_prod
+        S_coprod_char => C_coprod
+        S_sum_char => C_sum
+        S_bigwedge_char => C_bigwedge
+        S_bigvee_char => C_bigvee
+        S_bigcap_char => C_bigcap
+        S_bigcup_char => C_bigcup
+        S_bigodot_char => C_bigodot
+        S_bigoplus_char => C_bigoplus
+        S_bigotimes_char => C_bigotimes
+        S_biguplus_char => C_biguplus
+        S_bigsqcup_char => C_bigsqcup
+        S_int_char => C_int
+        S_iint_char => C_iint
+        S_iiint_char => C_iiint
+        S_oint_char => C_oint
+        S_oiint_char => C_oiint
+        S_oiiint_char => C_oiiint
+        _ => name
+    }
+}
+
+priv fn font_name(command: u32) -> u32 {
+    match command {
+        C_mathrm | C_rm => S_mathrm
+        C_mathit | C_it => S_mathit
+        C_mathbf | C_bold | C_bf => S_mathbf
+        C_mathnormal => S_mathnormal
+        C_mathsfit => S_mathsfit
+        C_mathbb | C_Bbb => S_mathbb
+        C_mathcal | C_cal => S_mathcal
+        C_mathfrak | C_frak => S_mathfrak
+        C_mathscr => S_mathscr
+        C_mathsf | C_sf => S_mathsf
+        _ => S_mathtt
+    }
+}
+
+priv fn math_class(command: u32) -> u32 {
+    match command {
+        C_mathord => S_mord
+        C_mathbin => S_mbin
+        C_mathrel => S_mrel
+        C_mathopen => S_mopen
+        C_mathclose => S_mclose
+        C_mathpunct => S_mpunct
+        _ => S_minner
+    }
+}
+
+/// Runs a command that has its arguments.
+pub fn Ctx.call(mut c: Ctx, name: u32, args: Args, loc: Loc, stop: u32) -> u32 fails { ParseError } {
+    let a = args.v[0]
+    let b = args.v[1]
+    let n = Node { kind: .Internal, mode: c.mode }
+    match function_of(name) {
+        // name: command; x: stretchy; y: shifts with the skew; a: base
+        F_accent => {
+            let wide = name == C_widehat || name == C_widetilde || name == C_widecheck
+            let plain = name is C_acute | C_grave | C_ddot | C_tilde | C_bar | C_breve | C_check | C_hat | C_vec | C_dot | C_mathring
+            n = Node { kind: .Accent, name, x: !plain, y: plain || wide, a: c.unwrap_group(a), ..n }
+        }
+        F_accent_text => {
+            if c.mode == .Math {
+                c.strict("LaTeX's accent ${c.s(name)} works only in text mode", "mathVsTextAccents", Loc {})?
+            }
+            n = Node { kind: .Accent, mode: .Text, name, y: true, a }
+        }
+        F_accent_under => n = Node { kind: .AccentUnder, name, a, ..n }
+        // a: above; b: below
+        F_x_arrow => n = Node { kind: .XArrow, name, a, b: args.opt, ..n }
+        // name: class; body; x: a single character
+        F_mclass => n = Node { kind: .Mclass, name: math_class(name), body: c.items(a), x: c.is_character_box(a), ..n }
+        F_binrel => n = Node { kind: .Mclass, name: c.binrel_class(a), body: c.items(b), x: c.is_character_box(b), ..n }
+        F_stackrel => {
+            let class = if name == C_stackrel { S_mrel } else { c.binrel_class(b) }
+            let base = c.node(Node { kind: .Op, mode: c.nodes[b].mode, x: true, y: true, w: name != C_stackrel, body: c.items(b) })
+            let script = Node { kind: .Supsub, mode: c.nodes[a].mode, a: base }
+            if name == C_underset { script.c = a } else { script.b = a }
+            let id = c.node(script)
+            n = Node { kind: .Mclass, name: class, body: c.list([id]), ..n }
+        }
+        F_boldsymbol => {
+            let font = c.node(Node { kind: .Font, mode: c.mode, name: S_boldsymbol, a })
+            n = Node { kind: .Mclass, name: c.binrel_class(a), body: c.list([font]), x: c.is_character_box(a), ..n }
+        }
+        F_pmb => n = Node { kind: .Pmb, name: c.binrel_class(a), body: c.items(a), ..n }
+        // x: on the left; a: label
+        F_cd_label => n = Node { kind: .Cdlabel, x: name == C__cdleft, a, ..n }
+        F_cd_parent => n = Node { kind: .Cdlabelparent, a, ..n }
+        F_char => {
+            let text = c.characters(a, "\\@char has non-numeric argument", false)?
+            let digits: u64 = 0
+            while digits < text.len() && is_digit(text.byte(digits)) { digits += 1 }
+            if digits == 0 { fail c.plain_error("\\@char has non-numeric argument $text") }
+            let code = std.num.parse_u64(text[0..digits]) ?? 0xffffffff
+            if code > 0x10ffff { fail c.plain_error("\\@char with invalid code point $text") }
+            let out = std.bytes.Bytes.new()
+            push_char(mut out, if code >= 0xd800 && code < 0xe000 { 0xfffd } else { code.to_u32() })
+            n = Node { kind: .Textord, name: c.names.intern(out.view_of()), ..n }
+        }
+        // name: colour; body
+        F_textcolor => n = Node { kind: .Color, name: c.nodes[a].name, body: c.items(b), ..n }
+        F_color => {
+            let color = c.nodes[a].name
+            let mark = c.toks.len()
+            let toks = c.keep(c.lex_name(color)?)
+            c.toks.truncate(mark)
+            c.define(C_current_color, Definition { toks, text: color }, false)
+            let body = c.parse_expression(true, stop)?
+            n = Node { kind: .Color, mode: c.mode, name: color, body }
+        }
+        // x: starts a new line; a: extra space
+        F_cr => {
+            let size: u32 = if c.future()?.name == '[' { c.parse_size(true)? } else { 0 }
+            let stays = false
+            if c.set.display {
+                if c.set.strict == .Error { stays = true } else {
+                    c.strict("In LaTeX, \\\\ or \\newline does nothing in display mode", "newLineInDisplayMode", Loc {})?
+                }
+            }
+            n = Node { kind: .Cr, x: !stays, a: if size == 0 { 0 } else { c.nodes[size].a }, ..n }
+        }
+        F_global => {
+            c.consume_spaces()?
+            let t = c.fetch()?
+            let to = global_form(t.name)
+            if to == 0 { fail c.error("Invalid token after macro prefix", t.loc) }
+            if name != C_long { c.next.name = to }
+            let id = c.parse_function(0, .Unnamed)?
+            if c.nodes[id].kind != .Internal || id == 0 { fail c.expected(.Internal, id) }
+            return id
+        }
+        F_def => c.run_def(name)?
+        F_let_ => {
+            let target = c.control_sequence()?
+            c.skip_space_tokens()?
+            let t = c.pop_token()?
+            if t.name == '=' {
+                t = c.pop_token()?
+                if t.name == ' ' { t = c.pop_token()? }
+            }
+            c.run_let(target, t, name == C__globallet)
+        }
+        F_futurelet => {
+            let target = c.control_sequence()?
+            let middle = c.pop_token()?
+            let t = c.pop_token()?
+            t = c.run_let(target, t, name == C__globalfuture)
+            c.stack.push(t)
+            c.stack.push(middle)
+        }
+        // name: delimiter; name2: class; level: size
+        F_delimsizing => {
+            let delim = c.delimiter(c.unwrap_group(a), name)?
+            let size = delimiter_size(name)
+            n = Node { kind: .Delimsizing, name: delim, name2: size.1, level: size.0, ..n }
+        }
+        // name: delimiter; name2: colour
+        F_right => {
+            let color: u32 = 0
+            let d = c.macro_of(C_current_color)
+            if d != 0 {
+                color = c.defs[d - N_MACROS].text
+                if color == 0 { fail c.plain_error("\\current@color set to non-string in \\right") }
+            }
+            n = Node { kind: .LeftrightRight, name: c.delimiter(a, name)?, name2: color, ..n }
+        }
+        // name, name2: delimiters; name3: colour of the right one; body
+        F_left => {
+            let left = c.delimiter(a, name)?
+            c.left_depth += 1
+            let body = c.parse_expression(false, 0)?
+            c.left_depth -= 1
+            c.expect(C_right, false)?
+            let right = c.nodes[c.parse_function(0, .Unnamed)?]
+            n = Node { kind: .Leftright, mode: c.mode, name: left, name2: right.name, name3: right.name2, body }
+        }
+        F_middle => {
+            let delim = c.delimiter(a, name)?
+            if c.left_depth == 0 { fail c.error("\\middle without preceding \\left", c.nodes[a].loc) }
+            n = Node { kind: .Middle, name: delim, ..n }
+        }
+        // name: command; name2: background; name3: border; a: body
+        F_colorbox => n = Node { kind: .Enclose, name, name2: c.nodes[a].name, a: b, ..n }
+        F_fcolorbox => n = Node { kind: .Enclose, name, name3: c.nodes[a].name, name2: c.nodes[b].name, a: args.v[2], ..n }
+        F_fbox | F_cancel | F_angl => n = Node { kind: .Enclose, name, a, ..n }
+        F_sout => {
+            if c.mode == .Math { c.strict("LaTeX's \\sout works only in text mode", "mathVsSout", Loc {})? }
+            n = Node { kind: .Enclose, name, a, ..n }
+        }
+        F_hline => fail c.plain_error("${c.s(name)} valid only within array environment")
+        F_environment => return c.run_environment(name, a)?
+        // name: font; a: body
+        F_font => n = Node { kind: .Font, name: font_name(name), a: c.unwrap_group(a), ..n }
+        F_old_font => {
+            let body = c.parse_expression(true, stop)?
+            let group = c.node(Node { kind: .Ordgroup, mode: c.mode, body })
+            n = Node { kind: .Font, name: font_name(name), a: group, ..n }
+        }
+        // a, b: numerator and denominator; c: bar size; x: \cfrac; y: has a bar; name, name2: delimiters
+        F_frac => {
+            let f = Node { kind: .Genfrac, a, b, x: name == C_cfrac, ..n }
+            match name {
+                C_cfrac | C_dfrac | C_frac | C_tfrac => f.y = true
+                C_dbinom | C_binom | C_tbinom => {
+                    f.name = '('
+                    f.name2 = ')'
+                }
+                C__bracefrac => {
+                    f.name = C_lbrace2
+                    f.name2 = C_rbrace2
+                }
+                C__brackfrac => {
+                    f.name = '['
+                    f.name2 = ']'
+                }
+                _ => {}
+            }
+            let id = c.node(f)
+            if name is C_cfrac | C_dfrac | C_dbinom { return c.styled(id, STYLE_DISPLAY) }
+            if name is C_tfrac | C_tbinom { return c.styled(id, STYLE_TEXT) }
+            return id
+        }
+        F_genfrac => {
+            let left = c.nodes[c.unwrap_group(a)]
+            let right = c.nodes[c.unwrap_group(b)]
+            let bar = c.nodes[args.v[2]]
+            let f = Node { kind: .Genfrac, a: args.v[4], b: args.v[5], ..n }
+            if left.kind == .Atom && left.level.to_u32() == G_OPEN { f.name = left.name }
+            if right.kind == .Atom && right.level.to_u32() == G_CLOSE { f.name2 = right.name }
+            if bar.x { f.y = true } else {
+                f.c = bar.a
+                f.y = c.sizes[bar.a].number > 0.0
+            }
+            let id = c.node(f)
+            let style = c.nodes[args.v[3]].body
+            if style.len > 0 {
+                let s = c.nodes[c.at(style, 0)]
+                if s.kind != .Textord { fail c.expected(.Textord, c.at(style, 0)) }
+                // To JavaScript a blank is the number 0.
+                if s.name == S_nbsp { return c.styled(id, STYLE_DISPLAY) }
+                if s.name >= '0' && s.name <= '3' { return c.styled(id, (s.name - '0').to_u8() * 2) }
+            }
+            return id
+        }
+        // name: the command it stands for; a: bar size
+        F_infix => {
+            let to = match name {
+                C_over => C_frac
+                C_choose => C_binom
+                C_atop => C__atopfrac
+                C_brace => C__bracefrac
+                _ => C__brackfrac
+            }
+            n = Node { kind: .Infix, name: to, loc, ..n }
+        }
+        F_above => n = Node { kind: .Infix, name: C__abovefrac, a: c.nodes[a].a, loc, ..n }
+        F_abovefrac => {
+            let bar = c.nodes[b].a
+            n = Node { kind: .Genfrac, a, b: args.v[2], c: bar, y: c.sizes[bar].number > 0.0, ..n }
+        }
+        // x: above
+        F_horiz_brace => n = Node { kind: .HorizBrace, name, x: name == C_overbrace || name == C_overbracket, a, ..n }
+        // name: address; body
+        F_href => {
+            let url = c.nodes[a].name
+            if !c.trusts(url) { return c.unsupported(name) }
+            n = Node { kind: .Href, name: url, body: c.items(b), ..n }
+        }
+        F_url => {
+            let url = c.nodes[a].name
+            if !c.trusts(url) { return c.unsupported(name) }
+            let s: str = c.s(url)
+            let chars = List {}
+            let i: u64 = 0
+            while i < s.len() {
+                let len = char_at(s, i).len
+                let ch = if s.byte(i) == '~' { C_textasciitilde } else { c.names.intern(s[i..i + len]) }
+                let id = c.node(Node { kind: .Textord, mode: .Text, name: ch })
+                c.push(mut chars, id)
+                i += len
+            }
+            let text = c.node(Node { kind: .Text, mode: c.mode, name: C_texttt, body: chars })
+            n = Node { kind: .Href, name: url, body: c.list([text]), ..n }
+        }
+        F_hbox => n = Node { kind: .Hbox, body: c.items(a), ..n }
+        F_html => return c.run_html(name, c.nodes[a].name, b)?
+        // a: for HTML; b: for MathML
+        F_html_mathml => n = Node { kind: .Htmlmathml, a, b, ..n }
+        F_includegraphics => return c.run_graphics(args.opt, c.nodes[a].name)?
+        F_kern => {
+            let size = c.nodes[a].a
+            let mu = c.sizes[size].unit == .Mu
+            if name == C_mkern || name == C_mskip {
+                if !mu {
+                    c.strict("LaTeX's ${c.s(name)} supports only mu units, not ${unit_text(c.sizes[size].unit)} units", "mathVsTextUnits", Loc {})?
+                }
+                if c.mode != .Math { c.strict("LaTeX's ${c.s(name)} works only in math mode", "mathVsTextUnits", Loc {})? }
+            } else if mu {
+                c.strict("LaTeX's ${c.s(name)} doesn't support mu units", "mathVsTextUnits", Loc {})?
+            }
+            n = Node { kind: .Kern, a: size, ..n }
+        }
+        // name: class; a: body
+        F_lap => {
+            let class = if name == C_mathllap { S_llap } else if name == C_mathrlap { S_rlap } else { S_clap }
+            n = Node { kind: .Lap, name: class, a, ..n }
+        }
+        F_math => {
+            let outer = c.mode
+            c.mode = .Math
+            let close: u32 = if name == '$' { '$' } else { C_paren_close }
+            let body = c.parse_expression(false, close)?
+            c.expect(close, true)?
+            c.mode = outer
+            n = Node { kind: .Styling, level: STYLE_TEXT, x: true, body, ..n }
+        }
+        F_math_close => fail c.plain_error("Mismatched ${c.s(name)}")
+        // body: one group for each style
+        F_mathchoice => n = Node { kind: .Mathchoice, body: c.list(args.v[0..4]), ..n }
+        // name or body; x: limits; y: always; z: a symbol; w: keeps its height; level 1: inside a script
+        F_big_op => n = Node { kind: .Op, name: operator_name(name), x: true, z: true, ..n }
+        F_integral => n = Node { kind: .Op, name: operator_name(name), z: true, ..n }
+        F_named_op => n = Node { kind: .Op, name, ..n }
+        F_limit_op => n = Node { kind: .Op, name, x: true, ..n }
+        F_mathop => n = Node { kind: .Op, body: c.items(a), ..n }
+        F_operatorname => n = Node { kind: .Operatorname, body: c.items(a), y: name == C_operatornamewithlimits, ..n }
+        F_overline => n = Node { kind: .Overline, a, ..n }
+        F_underline => n = Node { kind: .Underline, a, ..n }
+        F_phantom => n = Node { kind: .Phantom, body: c.items(a), ..n }
+        F_vphantom => n = Node { kind: .Vphantom, a, ..n }
+        // a: size; b: body
+        F_raisebox => n = Node { kind: .Raisebox, a: c.nodes[a].a, b, ..n }
+        F_reflectbox | F_mathreflectbox => n = Node { kind: .Reflectbox, a, ..n }
+        F_relax => {}
+        // a: shift; b: width; c: height
+        F_rule => n = Node { kind: .Rule, a: c.nodes[args.opt].a, b: c.nodes[a].a, c: c.nodes[b].a, ..n }
+        // level: size; body
+        F_sizing => {
+            let body = c.parse_expression(false, stop)?
+            n = Node { kind: .Sizing, mode: c.mode, level: size_level(name), body }
+        }
+        // a: body; x: height; y: depth
+        F_smash => {
+            let s = Node { kind: .Smash, a, x: true, y: true, ..n }
+            if args.opt != 0 {
+                s.x = false
+                s.y = false
+                let l = c.nodes[args.opt].body
+                for i in 0..l.len {
+                    let t = c.nodes[c.at(l, i)]
+                    if !t.kind.is_symbol() {
+                        fail internal("Expected node of symbol group type, but got node of type ${t.kind.text()}")
+                    }
+                    if t.name == 't' { s.x = true } else if t.name == 'b' { s.y = true } else {
+                        s.x = false
+                        s.y = false
+                        break
+                    }
+                }
+            }
+            n = s
+        }
+        // a: body; b: index
+        F_sqrt => n = Node { kind: .Sqrt, a, b: args.opt, ..n }
+        // level: style; x: resets the font; body
+        F_styling => {
+            let body = c.parse_expression(true, stop)?
+            let style = match name {
+                C_displaystyle => STYLE_DISPLAY
+                C_textstyle => STYLE_TEXT
+                C_scriptstyle => STYLE_SCRIPT
+                _ => STYLE_SCRIPTSCRIPT
+            }
+            n = Node { kind: .Styling, mode: c.mode, level: style, body }
+        }
+        // name: command; body
+        F_text => n = Node { kind: .Text, name, body: c.items(a), ..n }
+        F_vcenter => n = Node { kind: .Vcenter, a, ..n }
+        F_verb => fail c.plain_error("\\verb ended by end of line instead of matching delimiter")
+        _ => fail c.plain_error("No function handler for ${c.s(name)}")
+    }
+    c.node(n)
+}
+
+priv fn Ctx.styled(mut c: Ctx, id: u32, style: u8) -> u32 {
+    let body = c.list([id])
+    c.node(Node { kind: .Styling, mode: c.nodes[id].mode, level: style, body })
+}
+
+priv fn size_level(name: u32) -> u8 {
+    match name {
+        C_tiny => 1
+        C_sixptsize => 2
+        C_scriptsize => 3
+        C_footnotesize => 4
+        C_small => 5
+        C_normalsize => 6
+        C_large => 7
+        C_Large => 8
+        C_LARGE => 9
+        C_huge => 10
+        _ => 11
+    }
+}
+
+pub fn unit_text(u: Unit) -> str {
+    match u {
+        .Pt => "pt", .Mm => "mm", .Cm => "cm", .In => "in", .Bp => "bp", .Pc => "pc", .Dd => "dd", .Cc => "cc"
+        .Nd => "nd", .Nc => "nc", .Sp => "sp", .Px => "px", .Ex => "ex", .Em => "em", .Mu => "mu"
+    }
+}
+
+// ---- \def and \let ----
+
+priv fn global_form(name: u32) -> u32 {
+    match name {
+        C_global => C_global
+        C_long | C__globallong => C__globallong
+        C_def | C_gdef => C_gdef
+        C_edef | C_xdef => C_xdef
+        C_let => C__globallet
+        C_futurelet => C__globalfuture
+        _ => 0
+    }
+}
+
+priv fn Ctx.control_sequence(mut c: Ctx) -> u32 fails { ParseError } {
+    let t = c.pop_token()?
+    if t.name is '\\' | '{' | '}' | '$' | '&' | '#' | '^' | '_' | S_EOF { fail c.error("Expected a control sequence", t.loc) }
+    t.name
+}
+
+priv fn Ctx.run_let(mut c: Ctx, target: u32, t: Token, global: bool) -> Token {
+    let d = c.macro_of(t.name)
+    let tok = t
+    if d != 0 {
+        c.set_macro(target, d, global)
+    } else {
+        tok.noexpand = true
+        let start = c.def_toks.len().to_u32()
+        c.def_toks.push(tok)
+        c.define(target, Definition { toks: Run { start, len: 1 }, unexpandable: !c.is_expandable(t.name) }, global)
+    }
+    tok
+}
+
+priv fn Ctx.run_def(mut c: Ctx, command: u32) fails { ParseError } {
+    let mark = c.toks.len()
+    let name = c.control_sequence()?
+    let args: u32 = 0
+    let insert: Option<Token> = .None
+    // For each gap: a count, then the names.
+    let delims: Vec<u32> = [0]
+    let gap: u64 = 0
+    while c.future()?.name != '{' {
+        let t = c.pop_token()?
+        if t.name == '#' {
+            if c.future()?.name == '{' {
+                insert = .Some(c.future()?)
+                delims.push('{')
+                delims[gap] += 1
+                break
+            }
+            t = c.pop_token()?
+            if t.name < '1' || t.name > '9' { fail c.plain_error("Invalid argument number \"${c.s(t.name)}\"") }
+            if t.name - '0' != args + 1 { fail c.plain_error("Argument number \"${c.s(t.name)}\" out of order") }
+            args += 1
+            gap = delims.len()
+            delims.push(0)
+        } else if t.name == S_EOF {
+            fail c.plain_error("Expected a macro definition")
+        } else {
+            delims.push(t.name)
+            delims[gap] += 1
+        }
+    }
+    let body = c.consume_arg(List {})?.toks
+    if insert is .Some(t) {
+        let start = c.toks.len().to_u32()
+        c.toks.push(t)
+        for i in 0..body.len {
+            let k = c.toks[body.start + i]
+            c.toks.push(k)
+        }
+        body = Run { start, len: body.len + 1 }
+    }
+    if command == C_edef || command == C_xdef {
+        body = c.expand_tokens(body)?
+        c.reverse(body.start.to_u64())
+    }
+    let toks = c.keep(body)
+    let list = c.list(delims)
+    c.define(name, Definition { toks, args, delims: list, has_delims: true }, command == C_gdef || command == C_xdef)
+    c.toks.truncate(mark)
+}
+
+// ---- Commands that need trust ----
+
+/// Whether an address may be used: the setting allows it, and it hides no strange protocol.
+priv fn Ctx.trusts(c: Ctx, url: u32) -> bool {
+    if !c.set.trust { return false }
+    let s = c.names.text(url)
+    let from: u64 = 0
+    while from < s.len() && s[from] <= ' ' { from += 1 }
+    for i in from..s.len() {
+        let b = s[i]
+        if b == '\\' || b == '/' || b == '#' || b == '?' { return true }
+        if b == ':' {
+            if i == from || !is_letter(s[from]) { return false }
+            for x in s[from..i] {
+                if !is_letter(x) && !is_digit(x) && x != '+' && x != '-' && x != '.' { return false }
+            }
+            return true
+        }
+        if b == '&' && hides_colon(s[i + 1..]) { return false }
+    }
+    true
+}
+
+/// `&#58`, `&#x3a` or `&colon`, after the `&`.
+priv fn hides_colon(s: [u8]) -> bool {
+    let t: Vec<u8> = []
+    for b in s { t.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    if t.view_of().starts_with(b"colon") { return true }
+    if t.len() < 2 || t[0] != '#' { return false }
+    let hex = t[1] == 'x'
+    let i: u64 = if hex { 2 } else { 1 }
+    while i < t.len() && t[i] == '0' { i += 1 }
+    t.view_of()[i..].starts_with(if hex { b"3a" } else { b"58" })
+}
+
+// name: class; name3: attributes; body
+priv fn Ctx.run_html(mut c: Ctx, command: u32, value: u32, body: u32) -> u32 fails { ParseError } {
+    c.strict("HTML extension is disabled on strict mode", "htmlExtension", Loc {})?
+    let n = Node { kind: .Html, mode: c.mode, body: c.items(body) }
+    match command {
+        C_htmlClass => n.name = value
+        C_htmlId => c.set_prop(mut n.name3, S_id, .Name(value))
+        C_htmlStyle => c.set_prop(mut n.name3, S_style, .Name(value))
+        _ => {
+            let s: str = c.s(value)
+            let item: str = ""
+            let i: u64 = 0
+            loop {
+                if i == s.len() || s.byte(i) == ',' {
+                    let eq = item.find("=") catch { NotFound { .. } =>
+                        fail c.plain_error("\\htmlData key/value '$item' missing equals sign")
+                    }
+                    let key = c.name("data-${item[0..eq].trim()}")
+                    let v = c.names.intern(item[eq + 1..])
+                    c.set_prop(mut n.name3, key, .Name(v))
+                    if i == s.len() { break }
+                    item = ""
+                    i += 1
+                } else if s[i..].starts_with("{,}") {
+                    item.push(",")
+                    i += 3
+                } else {
+                    let len = char_at(s, i).len
+                    item.push(s[i..i + len])
+                    i += len
+                }
+            }
+        }
+    }
+    if !c.set.trust { return c.unsupported(command) }
+    c.node(n)
+}
+
+priv fn Ctx.graphics_size(mut c: Ctx, s: str) -> u32 fails { ParseError } {
+    let b: [u8] = s
+    let i: u64 = 0
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    let plain = i < b.len()
+    let points: u64 = 0
+    for x in b[i..] {
+        if x == '.' { points += 1 } else if !is_digit(x) { plain = false }
+    }
+    if plain && points <= 1 && !(b[i..] == b".") {
+        let v = number_of(b[i..])
+        return c.size(Size { number: if b[0] == '-' { 0.0 - v } else { v }, unit: .Bp })
+    }
+    let .Some(found) = find_size(b) else { fail c.plain_error("Invalid size: '$s' in \\includegraphics") }
+    let .Some(unit) = unit_of(b[found.unit_at], b[found.unit_at + 1]) else {
+        fail c.plain_error("Invalid unit: '${s[found.unit_at..found.unit_at + 2]}' in \\includegraphics.")
+    }
+    c.size(Size { number: found.number, unit })
+}
+
+// name: address; name2: description; a, b, c: height, width, total height
+priv fn Ctx.run_graphics(mut c: Ctx, options: u32, src: u32) -> u32 fails { ParseError } {
+    let width = c.size(Size { number: 0.0, unit: .Em })
+    let height = c.size(Size { number: 0.9, unit: .Em })
+    let total = width
+    let alt: str = ""
+    if options != 0 {
+        for part in c.s(c.nodes[options].name).split(",") {
+            let pair = part.split("=")
+            if pair.len() != 2 { continue }
+            let v = pair[1].trim()
+            match pair[0].trim() {
+                "alt" => alt = v
+                "width" => width = c.graphics_size(v)?
+                "height" => height = c.graphics_size(v)?
+                "totalheight" => total = c.graphics_size(v)?
+                _ => fail c.plain_error("Invalid key: '${pair[0]}' in \\includegraphics.")
+            }
+        }
+    }
+    if alt.is_empty() {
+        let s: str = c.s(src)
+        let from: u64 = 0
+        let dot: u64 = 0
+        for i in 0..s.len() {
+            if s.byte(i) == '/' || s.byte(i) == '\\' { from = i + 1 }
+        }
+        for i in from..s.len() {
+            if s.byte(i) == '.' { dot = i }
+        }
+        if dot > from { alt = s[from..dot].clone() }
+    }
+    if !c.trusts(src) { return c.unsupported(C_includegraphics) }
+    let name2 = c.name(alt)
+    c.node(Node { kind: .Includegraphics, mode: c.mode, name: src, name2, a: height, b: width, c: total })
+}

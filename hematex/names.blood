@@ -1,0 +1,117 @@
+/// Every string the renderer meets is a number: 1..127 are the ASCII characters themselves,
+/// the next ones are KaTeX's own names (tables.blood), and the rest are added while rendering.
+namespace hematex
+
+pub struct Names {
+    bytes: std.bytes.Bytes
+    start: Vec<u32>
+    /// Names added while rendering, by hash; 0 is an empty slot.
+    slots: Vec<u32>
+}
+
+pub fn Names.new() -> Names {
+    let bytes = std.bytes.Bytes.with_capacity(NAME_BYTES.len() + 4096)
+    bytes.push_bytes(NAME_BYTES)
+    Names { bytes, start: NAME_START[..].to_vec(), slots: Vec.filled(256, 0) }
+}
+
+/// Forgets the added names and keeps the memory.
+pub fn Names.reset(mut n: Names) {
+    if n.start.len() == NAME_START.len() { return }
+    n.bytes.truncate(NAME_BYTES.len())
+    n.start.truncate(NAME_START.len())
+    for s in mut n.slots { s = 0 }
+}
+
+@inline
+pub fn Names.text(n: Names, id: u32) -> [u8] {
+    n.bytes.view_of()[n.start[id].to_u64()..n.start[id + 1].to_u64()]
+}
+
+@overflow(wrap)
+priv fn name_hash(s: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for b in s { h = (h ^ b.to_u32()) * 16777619 }
+    h ^ (h >> 15)
+}
+
+pub fn Names.intern(mut n: Names, s: [u8]) -> u32 {
+    if s.len() == 0 { return 0 }
+    if s.len() == 1 && s[0] > 0 && s[0] < 128 { return s[0].to_u32() }
+    let h = name_hash(s)
+    let i = h & NAME_SLOTS_MASK
+    while NAME_SLOTS[i] != 0 {
+        let id = NAME_SLOTS[i].to_u32()
+        if n.text(id) == s { return id }
+        i = (i + 1) & NAME_SLOTS_MASK
+    }
+    let mask = (n.slots.len() - 1).to_u32()
+    i = h & mask
+    while n.slots[i] != 0 {
+        let id = n.slots[i]
+        if n.text(id) == s { return id }
+        i = (i + 1) & mask
+    }
+    let id = (n.start.len() - 1).to_u32()
+    n.bytes.push_bytes(s)
+    n.start.push(n.bytes.len().to_u32())
+    n.slots[i] = id
+    if (id - N_NAMES).to_u64() * 2 > n.slots.len() { n.grow() }
+    id
+}
+
+priv fn Names.grow(mut n: Names) {
+    let size = n.slots.len() * 2
+    let mask = (size - 1).to_u32()
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let last = (n.start.len() - 1).to_u32()
+    for id in N_NAMES..last {
+        let i = name_hash(n.text(id)) & mask
+        while slots[i] != 0 { i = (i + 1) & mask }
+        slots[i] = id
+    }
+    n.slots = slots
+}
+
+/// A decoded character and the number of bytes it takes.
+@derive(Copy)
+pub struct Char { cp: u32, len: u64 }
+
+@inline
+pub fn char_at(s: [u8], at: u64) -> Char {
+    let b = s[at].to_u32()
+    if b < 0x80 { return Char { cp: b, len: 1 } }
+    let b1 = s[at + 1].to_u32() & 63
+    if b < 0xe0 { return Char { cp: ((b & 31) << 6) | b1, len: 2 } }
+    let b2 = s[at + 2].to_u32() & 63
+    if b < 0xf0 { return Char { cp: ((b & 15) << 12) | (b1 << 6) | b2, len: 3 } }
+    Char { cp: ((b & 7) << 18) | (b1 << 12) | (b2 << 6) | (s[at + 3].to_u32() & 63), len: 4 }
+}
+
+/// What JavaScript's `charCodeAt(0)` gives for a name: the first UTF-16 unit, 0 for the empty name.
+pub fn Names.unit(n: Names, id: u32) -> u32 {
+    if id < 128 { return id }
+    first_unit(char_at(n.text(id), 0).cp)
+}
+
+pub fn first_unit(cp: u32) -> u32 {
+    if cp < 0x10000 { cp } else { 0xd800 + ((cp - 0x10000) >> 10) }
+}
+
+pub fn push_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    }
+}

@@ -1,0 +1,26 @@
+/// The WebAssembly module: one function, no imports.
+namespace web
+
+/// Renders `tex`, UTF-8, into `out` and returns the length of the result. If that is more than
+/// `out` holds, nothing was written: call again with more room.
+///
+/// `flags`: 1 display, 2 HTML only, 4 MathML only, 8 draw errors instead of returning them,
+/// 16 trust, 32 strict. A result that starts with `ParseError: ` is a message, not markup.
+@export("hematex_render")
+pub fn render(tex: [u8], mut out: [u8], flags: u32) -> u32 {
+    let set = hematex.Settings {
+        display: flags & 1 != 0
+        output: if flags & 2 != 0 { .Html } else if flags & 4 != 0 { .Mathml } else { .Both }
+        throw_on_error: flags & 8 == 0
+        trust: flags & 16 != 0
+        strict: if flags & 32 != 0 { .Error } else { .Ignore }
+    }
+    let r = hematex.Renderer.new(set)
+    let html = std.bytes.Bytes.with_capacity(16384)
+    r.render_into(std.text.from_utf8_lossy(tex), mut html) catch { hematex.ParseError { message, .. } => {
+        html.push_str("ParseError: ")
+        html.push_str(message)
+    } }
+    if html.len() <= out.len() { std.slice.copy_bytes(mut out, html.view_of()) }
+    html.len().to_u32()
+}

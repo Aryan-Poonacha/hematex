@@ -1,0 +1,471 @@
+/// \begin and \end: arrays, matrices, aligned equations and commutative diagrams.
+namespace hematex
+
+/// A column of an array: a rule if `rule` is `|` or `:`, else cells set to one side.
+@derive(Copy)
+pub struct Column {
+    rule: u8 = 0
+    align: u8 = 'c'
+    /// Space around the column in em, if it is not the usual.
+    before: Option<f64> = .None
+    after: Option<f64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Separation { Usual, Align, Alignat, Gather, Small, Diagram }
+
+/// The number of a row: none, an automatic one, or what \tag says.
+@derive(Copy)
+pub enum RowTag { None, Auto, Text(List) }
+
+pub struct ArrayData {
+    cols: Vec<Column> = []
+    rows: Vec<List> = []
+    /// Extra space after a row, as a size.
+    gaps: Vec<u32> = []
+    /// The rules before each row and after the last; 1 is a dashed one.
+    lines: Vec<List> = []
+    tags: Vec<RowTag> = []
+    stretch: f64 = 1.0
+    separation: Separation = .Usual
+    outer_space: bool = false
+    jot: bool = false
+    leqno: bool = false
+}
+
+priv struct ArrayStyle {
+    cols: Vec<Column> = []
+    /// 0 takes \arraystretch.
+    stretch: f64 = 0.0
+    separation: Separation = .Usual
+    outer_space: bool = false
+    jot: bool = false
+    /// Rows may have tags; `numbered` gives each one a number.
+    tagged: bool = false
+    numbered: bool = false
+    single_row: bool = false
+    keeps_empty_row: bool = false
+    max_cols: u32 = 0
+    leqno: bool = false
+}
+
+pub fn Ctx.run_environment(mut c: Ctx, command: u32, group: u32) -> u32 fails { ParseError } {
+    let loc = c.nodes[group].loc
+    let text = c.characters(group, "Environment name should contain only text characters and spaces", true)?
+    let name = c.name(text)
+    if command == C_end { return c.node(Node { kind: .Environment, mode: c.mode, name, loc }) }
+    let env: u8 = if name < N_NAMES { SYM_ENV[name] } else { 0 }
+    if env == 0 { fail c.error("No such environment: $text", loc) }
+    let arg: u32 = if env & 1 == 1 { c.parse_argument(.ArgumentOfBegin(name), 0, false)? } else { 0 }
+    let id = match env >> 1 {
+        E_array => c.array_environment(text, arg)?
+        E_matrix => c.matrix_environment(text)?
+        E_smallmatrix => c.parse_array(ArrayStyle { stretch: 0.5, separation: .Small }, STYLE_SCRIPT)?
+        E_subarray => c.subarray_environment(arg)?
+        E_cases => c.cases_environment(text)?
+        E_aligned => c.aligned_environment(text, arg)?
+        E_gather => {
+            if text != "gathered" { c.needs_display(text)? }
+            let cols: Vec<Column> = [Column {}]
+            c.parse_array(ArrayStyle {
+                cols, jot: true, separation: .Gather, tagged: text != "gathered", numbered: text == "gather"
+                keeps_empty_row: true, leqno: c.set.leqno
+            }, STYLE_DISPLAY)?
+        }
+        E_equation => {
+            c.needs_display(text)?
+            c.parse_array(ArrayStyle {
+                tagged: true, numbered: text == "equation", keeps_empty_row: true, single_row: true, max_cols: 1, leqno: c.set.leqno
+            }, STYLE_DISPLAY)?
+        }
+        _ => {
+            c.needs_display(text)?
+            c.parse_diagram()?
+        }
+    }
+    c.expect(C_end, false)?
+    let end = c.fetch()?
+    let closing = c.nodes[c.parse_function(0, .Unnamed)?].name
+    if closing != name {
+        fail c.error("Mismatch: \\begin{$text} matched by \\end{${c.s(closing)}}", end.loc)
+    }
+    id
+}
+
+priv fn Ctx.needs_display(c: Ctx, name: str) fails { ParseError } {
+    if !c.set.display { fail c.plain_error("{$name} can be used only in display mode.") }
+}
+
+priv fn cell_style(name: str) -> u8 { if name.starts_with("d") { STYLE_DISPLAY } else { STYLE_TEXT } }
+
+/// The rules at this place: a list with 1 for each dashed one and 0 for each solid one.
+priv fn Ctx.parse_lines(mut c: Ctx) -> List fails { ParseError } {
+    let l = List {}
+    c.consume_spaces()?
+    if c.fetch()?.name == C_relax {
+        c.consume()
+        c.consume_spaces()?
+    }
+    loop {
+        let t = c.fetch()?.name
+        if t != C_hline && t != C_hdashline { break }
+        c.consume()
+        c.push(mut l, if t == C_hdashline { 1 } else { 0 })
+        c.consume_spaces()?
+    }
+    l
+}
+
+priv fn Ctx.end_row(mut c: Ctx, mut d: ArrayData, tagged: bool, numbered: bool) fails { ParseError } {
+    if !tagged { return }
+    if c.macro_of(C_df_tag) != 0 {
+        d.tags.push(.Text(c.subparse([C_df_tag])?))
+        c.set_macro(C_df_tag, 0, true)
+    } else {
+        d.tags.push(if numbered && c.macro_of(C_eqnsw) == B_eqnsw { .Auto } else { .None })
+    }
+}
+
+priv fn Ctx.parse_array(mut c: Ctx, move s: ArrayStyle, style: u8) -> u32 fails { ParseError } {
+    c.begin_group()
+    if !s.single_row { c.set_macro(C_cr, B_cr, false) }
+    let stretch = s.stretch
+    if stretch == 0.0 {
+        stretch = 1.0
+        if c.macro_text(C_arraystretch)? is .Some(text) {
+            stretch = leading_number(text)
+            if !(stretch > 0.0) { fail c.plain_error("Invalid \\arraystretch: $text") }
+        }
+    }
+    c.begin_group()
+    let d = ArrayData {
+        stretch, cols: s.cols.clone(), separation: s.separation, outer_space: s.outer_space, jot: s.jot, leqno: s.leqno
+    }
+    let row = List {}
+    if s.numbered { c.set_macro(C_eqnsw, B_eqnsw, true) }
+    d.lines.push(c.parse_lines()?)
+    loop {
+        let cell = c.parse_expression(false, if s.single_row { C_end } else { C_backslash2 })?
+        c.end_group()
+        c.begin_group()
+        let group = c.node(Node { kind: .Ordgroup, mode: c.mode, body: cell })
+        let body = c.list([group])
+        let id = c.node(Node { kind: .Styling, mode: c.mode, level: style, x: true, body })
+        c.push(mut row, id)
+        let t = c.fetch()?
+        if t.name == '&' {
+            if s.max_cols > 0 && row.len == s.max_cols {
+                if s.single_row || s.separation != .Usual { fail c.error("Too many tab characters: &", t.loc) }
+                c.strict("Too few columns specified in the {array} column argument.", "textEnv", Loc {})?
+            }
+            c.consume()
+        } else if t.name == C_end {
+            c.end_row(mut d, s.tagged, s.numbered)?
+            // The empty row after a last `\\` does not count, unless it has a number of its own.
+            let named = s.tagged && match d.tags[d.tags.len() - 1] {
+                .Text(_) => true
+                .Auto => true
+                .None => false
+            }
+            if !(row.len == 1 && cell.len == 0 && (d.rows.len() > 0 || !s.keeps_empty_row) && !named) { d.rows.push(row) }
+            if d.lines.len() < d.rows.len() + 1 { d.lines.push(List {}) }
+            break
+        } else if t.name == C_backslash2 {
+            c.consume()
+            let size: u32 = if c.future()?.name != ' ' { c.parse_size(true)? } else { 0 }
+            d.gaps.push(if size == 0 { 0 } else { c.nodes[size].a })
+            c.end_row(mut d, s.tagged, s.numbered)?
+            d.lines.push(c.parse_lines()?)
+            d.rows.push(row)
+            row = List {}
+            if s.numbered { c.set_macro(C_eqnsw, B_eqnsw, true) }
+        } else {
+            fail c.error("Expected & or \\\\ or \\cr or \\end", t.loc)
+        }
+    }
+    c.end_group()
+    c.end_group()
+    c.array_node(move d)
+}
+
+priv fn Ctx.array_node(mut c: Ctx, move d: ArrayData) -> u32 {
+    c.arrays.push(move d)
+    c.node(Node { kind: .Array, mode: c.mode, a: (c.arrays.len() - 1).to_u32() })
+}
+
+/// `parseFloat`: the number a text starts with, or 0.
+priv fn leading_number(text: str) -> f64 {
+    let s = text.trim()
+    let i: u64 = 0
+    let neg = s.len() > 0 && s.byte(0) == '-'
+    if neg || (s.len() > 0 && s.byte(0) == '+') { i = 1 }
+    let from = i
+    let point = false
+    while i < s.len() && (is_digit(s.byte(i)) || (s.byte(i) == '.' && !point)) {
+        if s.byte(i) == '.' { point = true }
+        i += 1
+    }
+    let v = number_of(s[from..i])
+    if neg { 0.0 - v } else { v }
+}
+
+/// The nodes of a column argument.
+priv fn Ctx.column_nodes(mut c: Ctx, arg: u32) -> List {
+    if c.nodes[arg].kind.is_symbol() { c.list([arg]) } else { c.nodes[arg].body }
+}
+
+priv fn Ctx.column_node(c: Ctx, id: u32) -> Node fails { ParseError } {
+    let n = c.nodes[id]
+    if !n.kind.is_symbol() { fail internal("Expected node of symbol group type, but got node of type ${n.kind.text()}") }
+    n
+}
+
+priv fn Ctx.array_environment(mut c: Ctx, name: str, arg: u32) -> u32 fails { ParseError } {
+    let cols: Vec<Column> = []
+    let l = c.column_nodes(arg)
+    for i in 0..l.len {
+        let n = c.column_node(c.at(l, i))?
+        match n.name {
+            'l' | 'c' | 'r' => cols.push(Column { align: n.name.to_u8() })
+            '|' | ':' => cols.push(Column { rule: n.name.to_u8() })
+            _ => fail c.error("Unknown column alignment: ${c.s(n.name)}", n.loc)
+        }
+    }
+    let max_cols = cols.len().to_u32()
+    c.parse_array(ArrayStyle { cols, outer_space: true, max_cols }, cell_style(name))?
+}
+
+priv fn Ctx.subarray_environment(mut c: Ctx, arg: u32) -> u32 fails { ParseError } {
+    let cols: Vec<Column> = []
+    let l = c.column_nodes(arg)
+    for i in 0..l.len {
+        let n = c.column_node(c.at(l, i))?
+        if n.name != 'l' && n.name != 'c' { fail c.error("Unknown column alignment: ${c.s(n.name)}", n.loc) }
+        cols.push(Column { align: n.name.to_u8() })
+    }
+    if cols.len() > 1 { fail c.plain_error("{subarray} can contain only one column") }
+    let id = c.parse_array(ArrayStyle { cols, stretch: 0.5 }, STYLE_SCRIPT)?
+    let k = c.nodes[id].a
+    if c.arrays[k].rows.len() > 0 && c.arrays[k].rows[0].len > 1 { fail c.plain_error("{subarray} can contain only one column") }
+    id
+}
+
+priv fn Ctx.fenced(mut c: Ctx, id: u32, left: u32, right: u32) -> u32 {
+    let body = c.list([id])
+    c.node(Node { kind: .Leftright, mode: c.mode, name: left, name2: right, body })
+}
+
+priv fn Ctx.matrix_environment(mut c: Ctx, name: str) -> u32 fails { ParseError } {
+    let align: u8 = 'c'
+    if name.ends_with("*") {
+        c.consume_spaces()?
+        if c.fetch()?.name == '[' {
+            c.consume()
+            c.consume_spaces()?
+            let t = c.fetch()?
+            if t.name != 'l' && t.name != 'c' && t.name != 'r' { fail c.error("Expected l or c or r", t.loc) }
+            align = t.name.to_u8()
+            c.consume()
+            c.consume_spaces()?
+            c.expect(']', true)?
+            c.consume()
+        }
+    }
+    let first: Vec<Column> = [Column { align }]
+    let id = c.parse_array(ArrayStyle { cols: first }, cell_style(name))?
+    let k = c.nodes[id].a
+    let most: u32 = 0
+    for r in c.arrays[k].rows { most = std.num.max(most, r.len) }
+    c.arrays[k].cols = Vec.filled(most.to_u64(), Column { align })
+    match name.byte(0) {
+        'p' => c.fenced(id, '(', ')')
+        'b' => c.fenced(id, '[', ']')
+        'B' => c.fenced(id, C_lbrace2, C_rbrace2)
+        'v' => c.fenced(id, '|', '|')
+        'V' => c.fenced(id, C_Vert, C_Vert)
+        _ => id
+    }
+}
+
+priv fn Ctx.cases_environment(mut c: Ctx, name: str) -> u32 fails { ParseError } {
+    let left = Column { align: 'l', before: .Some(0.0), after: .Some(1.0) }
+    let cols: Vec<Column> = [left, Column { after: .Some(0.0), ..left }]
+    let id = c.parse_array(ArrayStyle { cols, stretch: 1.2 }, cell_style(name))?
+    if name.contains("r") { c.fenced(id, '.', C_rbrace2) } else { c.fenced(id, C_lbrace2, '.') }
+}
+
+priv fn Ctx.aligned_environment(mut c: Ctx, name: str, arg: u32) -> u32 fails { ParseError } {
+    let inner = name.contains("ed")
+    if !inner { c.needs_display(name)? }
+    let split = name == "split"
+    let tagged = !inner && !split
+    let id = c.parse_array(ArrayStyle {
+        jot: true, tagged, numbered: tagged && !name.contains("*"), keeps_empty_row: true, separation: .Align
+        max_cols: if split { 2 } else { 0 }, leqno: c.set.leqno
+    }, STYLE_DISPLAY)?
+    let wanted: u32 = 0
+    if arg != 0 && c.nodes[arg].kind == .Ordgroup {
+        let message = "Number of columns should be a positive integer"
+        let text = c.characters(arg, message, false)?
+        let v = std.num.parse_u64(text) ?? 0
+        if v < 1 || !is_digit(text.byte(0)) { fail c.error(message, c.nodes[arg].loc) }
+        wanted = std.num.min(v, 1000000).to_u32()
+    }
+    let k = c.nodes[id].a
+    let count = wanted * 2
+    // An empty group before every second cell makes an operator at its start a binary one.
+    let empty = c.node(Node { kind: .Ordgroup, mode: c.mode })
+    for r in 0..c.arrays[k].rows.len() {
+        let row = c.arrays[k].rows[r]
+        let i: u32 = 1
+        while i < row.len {
+            let cell = c.at(c.nodes[c.at(row, i)].body, 0)
+            let body = c.nodes[cell].body
+            c.insert(mut body, 0, empty)
+            c.nodes[cell].body = body
+            i += 2
+        }
+        if wanted > 0 {
+            if row.len > wanted * 2 {
+                let half = if row.len % 2 == 1 { ".5" } else { "" }
+                fail c.error("Too many math in a row: expected $wanted, but got ${row.len / 2}$half", c.nodes[c.at(row, 0)].loc)
+            }
+        } else {
+            count = std.num.max(count, row.len)
+        }
+    }
+    let cols: Vec<Column> = []
+    for i in 0..count {
+        cols.push(Column {
+            align: if i % 2 == 1 { 'l' } else { 'r' }
+            before: .Some(if i > 0 && i % 2 == 0 && wanted == 0 { 1.0 } else { 0.0 })
+            after: .Some(0.0)
+        })
+    }
+    c.arrays[k].cols = cols
+    c.arrays[k].separation = if wanted == 0 { .Align } else { .Alignat }
+    id
+}
+
+// ---- Commutative diagrams ----
+
+priv fn Ctx.new_cell(mut c: Ctx, body: List) -> u32 {
+    c.node(Node { kind: .Styling, level: STYLE_DISPLAY, x: true, body })
+}
+
+priv fn Ctx.diagram_arrow(mut c: Ctx, arrow: u32, above: u32, below: u32) -> u32 fails { ParseError } {
+    let none = Loc {}
+    match arrow {
+        '>' => c.call(C__cdrightarrow, Args { v: [above, 0, 0, 0, 0, 0], opt: below }, none, 0)?
+        '<' => c.call(C__cdleftarrow, Args { v: [above, 0, 0, 0, 0, 0], opt: below }, none, 0)?
+        '=' => c.call(C__cdlongequal, Args {}, none, 0)?
+        'A' | 'V' => {
+            let left = c.call(C__cdleft, Args { v: [above, 0, 0, 0, 0, 0] }, none, 0)?
+            let bare = c.node(Node { kind: .Atom, name: if arrow == 'A' { C_uparrow } else { C_downarrow }, level: G_REL.to_u8() })
+            let sized = c.call(C_Big, Args { v: [bare, 0, 0, 0, 0, 0] }, none, 0)?
+            let right = c.call(C__cdright, Args { v: [below, 0, 0, 0, 0, 0] }, none, 0)?
+            let body = c.list([left, sized, right])
+            let group = c.node(Node { kind: .Ordgroup, body })
+            c.call(C__cdparent, Args { v: [group, 0, 0, 0, 0, 0] }, none, 0)?
+        }
+        '|' => {
+            let bar = c.node(Node { kind: .Textord, name: C_Vert })
+            c.call(C_Big, Args { v: [bar, 0, 0, 0, 0, 0] }, none, 0)?
+        }
+        _ => c.node(Node { kind: .Textord, name: ' ' })
+    }
+}
+
+priv fn Ctx.parse_diagram(mut c: Ctx) -> u32 fails { ParseError } {
+    c.begin_group()
+    c.set_macro(C_cr, B_cr, false)
+    c.begin_group()
+    let parsed: Vec<List> = []
+    loop {
+        parsed.push(c.parse_expression(false, C_backslash2)?)
+        c.end_group()
+        c.begin_group()
+        let t = c.fetch()?
+        if t.name == '&' || t.name == C_backslash2 {
+            c.consume()
+        } else if t.name == C_end {
+            if parsed[parsed.len() - 1].len == 0 { parsed.truncate(parsed.len() - 1) }
+            break
+        } else {
+            fail c.error("Expected \\\\ or \\cr or \\end", t.loc)
+        }
+    }
+    let d = ArrayData { jot: true, separation: .Diagram, gaps: [0] }
+    for i in 0..parsed.len() {
+        let nodes = parsed[i]
+        let row = List {}
+        let cell = List {}
+        let j: u32 = 0
+        while j < nodes.len {
+            let id = c.at(nodes, j)
+            let n = c.nodes[id]
+            if !(n.kind == .Textord && n.name == '@') {
+                c.push(mut cell, id)
+                j += 1
+                continue
+            }
+            let before = c.new_cell(cell)
+            c.push(mut row, before)
+            j += 1
+            if j == nodes.len { fail internal("Cannot read properties of undefined (reading 'type')") }
+            let mark = c.nodes[c.at(nodes, j)]
+            if !mark.kind.is_symbol() {
+                fail internal("Expected node of symbol group type, but got node of type ${mark.kind.text()}")
+            }
+            let labels: [List; 2] = [List {}, List {}]
+            if mark.name is '<' | '>' | 'A' | 'V' {
+                for side in 0..2 {
+                    let open = true
+                    let k = j + 1
+                    while k < nodes.len {
+                        let x = c.nodes[c.at(nodes, k)]
+                        if (x.kind == .Mathord || x.kind == .Atom) && x.name == mark.name {
+                            open = false
+                            j = k
+                            break
+                        }
+                        if x.kind == .Textord && x.name == '@' {
+                            fail c.error("Missing a ${c.s(mark.name)} character to complete a CD arrow.", x.loc)
+                        }
+                        let label = labels[side]
+                        c.push(mut label, c.at(nodes, k))
+                        labels[side] = label
+                        k += 1
+                    }
+                    if open { fail c.error("Missing a ${c.s(mark.name)} character to complete a CD arrow.", c.nodes[c.at(nodes, j)].loc) }
+                }
+            } else if !(mark.name is '=' | '|' | '.') {
+                fail c.error("Expected one of \"<>AV=|.\" after @", mark.loc)
+            }
+            let above = c.node(Node { kind: .Ordgroup, body: labels[0] })
+            let below = c.node(Node { kind: .Ordgroup, body: labels[1] })
+            let arrow = c.diagram_arrow(mark.name, above, below)?
+            let body = c.list([arrow])
+            let wrapped = c.new_cell(body)
+            c.push(mut row, wrapped)
+            cell = List {}
+            j += 1
+        }
+        if i % 2 == 0 {
+            let last = c.new_cell(cell)
+            c.push(mut row, last)
+        } else if row.len > 0 {
+            // A row of vertical arrows starts at the edge.
+            row = row.part(1, row.len)
+        }
+        d.rows.push(row)
+    }
+    d.rows.push(List {})
+    c.end_group()
+    c.end_group()
+    let quarter = Column { before: .Some(0.25), after: .Some(0.25) }
+    d.cols = Vec.filled(d.rows[0].len.to_u64(), quarter)
+    d.lines = Vec.filled(d.rows.len() + 1, List {})
+    c.mode = .Math
+    c.array_node(move d)
+}

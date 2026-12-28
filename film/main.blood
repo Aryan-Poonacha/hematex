@@ -1,0 +1,314 @@
+/// The HemaTeX trailer. One shot: a drop of blood turns a formula red, two renderers race in real time,
+/// and the formulas of 103,559 arXiv papers pass by. Every formula in it is HemaTeX's own output.
+/// Stage coordinates: 960 x 540 points.
+namespace bloodshot.hematex
+
+priv const ASSETS: str = "originals"
+priv const MAIN: u8 = 16
+
+priv const GROUND: ui.Color = ui.Color.srgb(18u8, 11u8, 11u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(245u8, 236u8, 226u8, 1.0)
+priv const SOFT: ui.Color = ui.Color.srgb(164u8, 146u8, 138u8, 1.0)
+priv const TRACK: ui.Color = ui.Color.srgb(46u8, 33u8, 32u8, 1.0)
+priv const BLOOD: ui.Color = ui.Color.srgb(224u8, 24u8, 45u8, 1.0)
+
+// The story, in milliseconds.
+priv const LAND: u64 = 1500
+priv const LEAVE: u64 = 3900
+priv const LANES: u64 = 3980
+priv const GO: u64 = 5600
+/// Measured: 20,000 formulas, one thread each; the median of five runs against the best of five of KaTeX. Shown in real time.
+priv const OURS: u64 = 600
+priv const THEIRS: u64 = 4810
+priv const RACE_END: u64 = GO + THEIRS
+priv const WALL: u64 = RACE_END + 2000
+priv const COUNTED: u64 = WALL + 2700
+priv const LOGO: u64 = COUNTED + 2100
+priv const END: u64 = LOGO + 4200
+
+// The drop lands on the equals sign.
+priv const CX: f32 = 480.0
+priv const CY: f32 = 286.0
+
+priv fn at(ms: u64) -> u64 { bloodshot.ms(ms) }
+priv fn ease(t: u64, from: u64, dur: u64) -> f32 { bloodshot.ease_at(bloodshot.Ease.CubicInOut, bloodshot.ramp(t, at(from), at(dur))) }
+priv fn out(t: u64, from: u64, dur: u64) -> f32 { bloodshot.ease_at(bloodshot.Ease.ExpoOut, bloodshot.ramp(t, at(from), at(dur))) }
+/// Fades in at `from` and out before `to`.
+priv fn shown(t: u64, from: u64, to: u64) -> f32 { bloodshot.ramp(t, at(from), at(260)) * (1.0 - bloodshot.ramp(t, at(to - 260), at(260))) }
+
+priv const LINES: [str; 9] = [
+    "This is KaTeX. It draws maths all over the web.", "Rewritten in Blood."
+    "20,000 formulas from arXiv. One thread each. Real time.", "HemaTeX", "KaTeX", "Done. KaTeX is still going."
+    "8× as fast", "formulas from arXiv. Every byte the same.", "KaTeX, rewritten in Blood."
+]
+priv const REPO: str = "github.com/Aryan-Poonacha/hematex"
+
+/// Widths of the lines at one point, measured once.
+@derive(Copy)
+pub struct Trailer { pub w: [f32; 9], pub repo_w: f32, pub digit_w: f32, pub comma_w: f32 }
+
+priv fn centered(r: Trailer, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, line: u64, y: f32, size: f32, ink: ui.Color, alpha: f32) {
+    if alpha < 0.01 { return }
+    let spec = bloodshot.TextSpec { x: CX - r.w[line] * size * 0.5, y, size_pt: size, face: MAIN, ink: ink.with_alpha(alpha) }
+    bloodshot.draw_text(mut v, mut stage, "line$line", LINES[line], spec)
+}
+
+priv fn bar(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    if ink.a < 0.01 { return }
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius: std.num.min(4.0, w * 0.5), fill: ink })
+}
+
+priv fn disc(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, rx: f32, ry: f32, ink: ui.Color) {
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x - rx, y - ry, 2.0 * rx, 2.0 * ry), bloodshot.PanelSpec { radius: std.num.min(rx, ry), fill: ink })
+}
+
+// ---- The formula and the drop ----
+
+priv fn opening(r: Trailer, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    if t >= at(LEAVE + 300) { return }
+    let alpha = 1.0 - bloodshot.ramp(t, at(LEAVE), at(300))
+    let w: f32 = 760.0
+    let h = w * 391.0 / 1879.0
+    let rect = ui.Rect.new(CX - w * 0.5, CY - h * 0.5, w, h)
+    // Red spreads from where the drop lands.
+    let reach = out(t, LAND, 1500) * (w * 0.5 + 4.0)
+    if reach < 0.5 {
+        stage.image(1u32, rect, alpha)
+    } else {
+        let left = CX - reach
+        let right = CX + reach
+        stage.image_clipped(1u32, rect, ui.Rect.new(rect.x - 2.0, rect.y, std.num.max(0.1, left - rect.x + 2.0), h), alpha, false)
+        stage.image_clipped(1u32, rect, ui.Rect.new(right, rect.y, std.num.max(0.1, rect.x + w + 2.0 - right), h), alpha, false)
+        stage.image_clipped(2u32, rect, ui.Rect.new(left, rect.y, reach * 2.0, h), alpha, false)
+    }
+    centered(r, mut v, mut stage, 0, 112.0, 31.0, PAPER, 1.0 - bloodshot.ramp(t, at(LAND - 60), at(200)))
+    centered(r, mut v, mut stage, 1, 108.0, 38.0, BLOOD, bloodshot.ramp(t, at(LAND + 160), at(260)) * alpha)
+    // It falls faster and faster, draws a tail behind it, and sinks into the formula where it lands.
+    let fall = bloodshot.ramp(t, at(LAND - 700), at(700))
+    let sunk = bloodshot.ramp(t, at(LAND), at(150))
+    if fall > 0.0 && sunk < 1.0 {
+        let y = 0.0 - 30.0 + (CY + 30.0) * fall * fall
+        stage.bleed_begin(v)
+        for i in 0..6 {
+            let k = (5 - i).to_f32()
+            let size = (9.0 - 1.55 * k) * (1.0 - 0.6 * sunk)
+            let ink = BLOOD.with_alpha(bloodshot.ramp(t, at(LAND - 700), at(120)) * (1.0 - sunk))
+            disc(mut v, "drop$i", CX, y - k * (2.0 + 5.5 * fall) * (1.0 - sunk), size, size, ink)
+        }
+        stage.bleed_end(v)
+    }
+    for i in 0..3 {
+        let ring = bloodshot.ramp(t, at(LAND + i * 130), at(1000))
+        if ring > 0.0 && ring < 1.0 {
+            let rx = 10.0 + 150.0 * bloodshot.ease_at(bloodshot.Ease.CubicOut, ring)
+            let ink = BLOOD.with_alpha((1.0 - ring) * std.num.min(1.0, ring * 12.0) * 0.5)
+            let _ = bloodshot.draw_panel(mut v, "ring$i", ui.Rect.new(CX - rx, CY - rx, 2.0 * rx, 2.0 * rx), bloodshot.PanelSpec { radius: rx, border: ink, border_w: 1.5 })
+        }
+    }
+}
+
+// ---- The race ----
+
+priv fn lane(r: Trailer, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, line: u64, y: f32, dur: u64, ink: ui.Color, alpha: f32) {
+    let done = bloodshot.ramp(t, at(GO), at(dur))
+    let x: f32 = 110.0
+    let w: f32 = 740.0
+    let name = bloodshot.TextSpec { x, y: y - 40.0, size_pt: 27.0, face: MAIN, ink: ink.with_alpha(alpha) }
+    bloodshot.draw_text(mut v, mut stage, "name$line", LINES[line], name)
+    bar(mut v, "track$line", x, y, w, 30.0, TRACK.with_alpha(alpha))
+    bar(mut v, "bar$line", x, y, std.num.max(2.0, w * done), 30.0, ink.with_alpha(alpha))
+    // The clock, to a hundredth of a second.
+    let ms = std.num.min(dur, if t > at(GO) { (t - at(GO)) / 1000000 } else { 0 })
+    let cents = ms / 10
+    let tail = cents % 100
+    let clock = if tail < 10 { "${cents / 100}.0$tail s" } else { "${cents / 100}.$tail s" }
+    let time = bloodshot.TextSpec { x: x + w - 27.0 * 3.02, y: y - 40.0, size_pt: 27.0, face: MAIN, ink: ink.with_alpha(alpha) }
+    bloodshot.draw_text(mut v, mut stage, "time$line", clock, time)
+}
+
+priv fn race(r: Trailer, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let alpha = shown(t, LANES, WALL)
+    if alpha <= 0.0 { return }
+    centered(r, mut v, mut stage, 2, 92.0, 28.0, SOFT, alpha)
+    lane(r, t, mut v, mut stage, 3, 212.0, OURS, BLOOD, alpha)
+    lane(r, t, mut v, mut stage, 4, 318.0, THEIRS, PAPER, alpha)
+    centered(r, mut v, mut stage, 5, 408.0, 27.0, SOFT, shown(t, GO + 1500, RACE_END - 40))
+    centered(r, mut v, mut stage, 6, 392.0, 56.0, BLOOD, shown(t, RACE_END + 60, WALL))
+}
+
+// ---- The formulas ----
+
+const ROW_W: [f32; 9] = [5544.0, 6829.0, 5662.0, 6640.0, 5796.0, 5331.0, 5697.0, 4820.0, 6404.0]
+
+priv fn wall(r: Trailer, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let alpha = shown(t, WALL - 100, LOGO + 100)
+    if alpha <= 0.0 { return }
+    let s = bloodshot.secs(t - at(WALL - 100))
+    stage.bleed_begin(v)
+    for i in 0..9 {
+        let w = ROW_W[i] * 0.42
+        let h: f32 = 158.0 * 0.42
+        let speed = 105.0 + (i * 37 % 5).to_f32() * 22.0
+        // Rows run against each other.
+        let x = if i % 2 == 0 { 0.0 - 60.0 - s * speed } else { 960.0 + 60.0 - w + s * speed }
+        let y = 0.0 - 6.0 + i.to_f32() * 61.0
+        // The middle rows give way to the number.
+        if i != 3 && i != 4 && i != 5 { stage.image((3 + i).to_u32(), ui.Rect.new(x, y, w, h), alpha * 0.46) }
+    }
+    stage.bleed_end(v)
+    // A new number every twentieth of a second, so that it can be read; the digits keep their places.
+    let step = t / at(50) * at(50)
+    let n = if t >= at(COUNTED) { 103559 } else { 10000 + (93559.0 * out(step, WALL, COUNTED - WALL).to_f64()).to_u64() }
+    let size: f32 = 104.0
+    let digit = size * r.digit_w
+    let comma = size * r.comma_w
+    let right = CX + (6.0 * digit + comma) * 0.5
+    let text = "$n"
+    for i in 0..text.len() {
+        let place = text.len() - 1 - i
+        let x = right - (place + 1).to_f32() * digit - (if place >= 3 { comma } else { 0.0 })
+        // The last digit to come is reached 1.31 s into the count.
+        let there = if place == 5 { bloodshot.ramp(t, at(WALL + 1310), at(160)) } else { 1.0 }
+        let one = bloodshot.TextSpec { x, y: 188.0, size_pt: size, face: MAIN, ink: BLOOD.with_alpha(alpha * there) }
+        bloodshot.draw_text(mut v, mut stage, "place$place", text[i..i + 1], one)
+    }
+    let mark = bloodshot.TextSpec { x: right - 3.0 * digit - comma, y: 188.0, size_pt: size, face: MAIN, ink: BLOOD.with_alpha(alpha) }
+    bloodshot.draw_text(mut v, mut stage, "comma", ",", mark)
+    centered(r, mut v, mut stage, 7, 312.0, 27.0, PAPER, alpha)
+}
+
+// ---- The name ----
+
+priv fn name_card(r: Trailer, t: u64, mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    if t < at(LOGO) { return }
+    let a = bloodshot.ramp(t, at(LOGO), at(300))
+    let w: f32 = 560.0
+    let h = w * 382.0 / 1269.0
+    let rect = ui.Rect.new(CX - w * 0.5, 138.0, w, h)
+    // "Hema" fills with blood from the left; "TeX" stays paper.
+    let cut = w * 0.578
+    let fill = out(t, LOGO + 250, 1100) * cut
+    stage.image_clipped(12u32, rect, ui.Rect.new(rect.x + fill, rect.y, w - fill, h), a, false)
+    if fill > 0.5 { stage.image_clipped(13u32, rect, ui.Rect.new(rect.x, rect.y, fill, h), a, false) }
+    centered(r, mut v, mut stage, 8, 326.0, 31.0, PAPER, bloodshot.ramp(t, at(LOGO + 700), at(300)))
+    let link = bloodshot.TextSpec { x: CX - r.repo_w * 11.0, y: 384.0, size_pt: 22.0, face: MAIN, ink: SOFT.with_alpha(bloodshot.ramp(t, at(LOGO + 1100), at(300))) }
+    bloodshot.draw_text(mut v, mut stage, "link", REPO, link)
+}
+
+impl bloodshot.Painter for Trailer {
+    fn draw(r: Trailer, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root_st = v.style(ui.Style { bg: .Some(GROUND) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            opening(r, t, mut v, mut stage)
+            race(r, t, mut v, mut stage)
+            wall(r, t, mut v, mut stage)
+            name_card(r, t, mut v, mut stage)
+        }
+    }
+}
+
+// ---- Sound: a heartbeat, and one sound for each thing that happens ----
+
+priv fn beat(mut tr: audio.sfx.Track, ms: u64, gain: f64) {
+    tr.sub_lock(at(ms), 86.0, 41.0, 210.0, gain)
+    tr.sub_lock(at(ms + 230), 74.0, 38.0, 190.0, gain * 0.62)
+}
+
+priv fn soundtrack() -> audio.Buffer {
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), at(END))
+    // Four low notes under the formulas, and the chord of the name.
+    let steps: [f32; 8] = [50.0, 57.0, 62.0, 65.0, 69.0, 65.0, 62.0, 57.0]
+    for i in 0..18 {
+        let when = WALL + i * 250
+        if when < LOGO - 200 { score.string_pluck(audio.PluckSpec.nylon_guitar(at(when), steps[i % 8], 0.55)) }
+    }
+    for note in [38.0f32, 50.0f32, 57.0f32, 62.0f32, 66.0f32, 74.0f32] { score.string_pluck(audio.PluckSpec.nylon_guitar(at(LOGO + 40), note, 0.8)) }
+    let mix = bloodshot.MixGraph.new(at(END), 48000u32)
+    mix.target_lufs = -14.0
+    mix.max_dbtp = -1.5
+    mix.add_music(score.bounce_raw(audio.KitBank.empty()), 0, 0, at(END), -8.0)
+    // A low D under everything, so that the pauses are quiet and not dead.
+    mix.foley.add_studio_bed(END.to_f64() / 1000.0, 73.42, -46.0)
+    beat(mut mix.foley, 200, 0.35)
+    mix.foley.add_anticipation_riser((LAND.to_f64()) / 1000.0, 0.6, -26.0)
+    mix.foley.add_cinema_impact((LAND.to_f64()) / 1000.0, 0.8, -9.0)
+    for ms in [2700u64, 3700, 4700] { beat(mut mix.foley, ms, 0.5) }
+    // The race: the heart speeds up, then waits for KaTeX.
+    mix.foley.add_harmonic_tick(GO.to_f64() / 1000.0, 440.0, 0.0, -14.0)
+    mix.foley.chime(at(GO + OURS), 1174.7, 700.0, 0.3, 0.0, 0.32)
+    let ms = GO + 900
+    while ms < RACE_END - 200 {
+        beat(mut mix.foley, ms, 0.42)
+        ms += 620
+    }
+    let k: u64 = 0
+    while GO + k * 160 < RACE_END {
+        mix.foley.ticker_tick(at(GO + k * 160), 1.0, 0.10)
+        k += 1
+    }
+    mix.foley.add_cinema_impact(RACE_END.to_f64() / 1000.0, 1.1, -13.0)
+    mix.foley.chime(at(COUNTED), 880.0, 900.0, 0.3, 0.0, 0.22)
+    mix.foley.add_cinema_impact(LOGO.to_f64() / 1000.0, 0.7, -11.0)
+    beat(mut mix.foley, LOGO + 1500, 0.4)
+    beat(mut mix.foley, LOGO + 2600, 0.28)
+    mix.bounce_report().buffer
+}
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Trailer> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let font = "$ASSETS/KaTeX_Main-Regular.ttf"
+    let _ = bloodshot.register_font_file(font, MAIN)
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Formula")
+    for (ms, name) in [(LAND, "Blood"), (GO, "Race"), (RACE_END, "Result"), (WALL, "Formulas"), (LOGO, "Name")] {
+        seq.seek(at(ms))
+        let _ = seq.beat(name)
+    }
+    seq.seek(at(END))
+    bloodshot.write_wav_i16(path, soundtrack())?
+    let w: [f32; 9] = [0.0; 9]
+    for i in 0..9 { w[i] = bloodshot.exact_advance(LINES[i], 100.0, MAIN) / 100.0 }
+    let images: Vec<bloodshot.ImageSpec> = [
+        bloodshot.ImageSpec { slot: 1u32, path: "$ASSETS/ramanujan_paper.png" }, bloodshot.ImageSpec { slot: 2u32, path: "$ASSETS/ramanujan_blood.png" }
+        bloodshot.ImageSpec { slot: 12u32, path: "$ASSETS/logo_paper.png" }, bloodshot.ImageSpec { slot: 13u32, path: "$ASSETS/logo_blood.png" }
+    ]
+    for i in 0..9 { images.push(bloodshot.ImageSpec { slot: (3 + i).to_u32(), path: "$ASSETS/row$i.png" }) }
+    bloodshot.Scene<Trailer> {
+        title: "HemaTeX", duration_ns: at(END), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(4u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: Trailer {
+            w, repo_w: bloodshot.exact_advance(REPO, 100.0, MAIN) / 100.0
+            digit_w: bloodshot.exact_advance("0", 100.0, MAIN) / 100.0, comma_w: bloodshot.exact_advance(",", 100.0, MAIN) / 100.0
+        }
+        auto_glide: true, audio: [bloodshot.AudioClip.single(path)]
+        fonts: [bloodshot.FontSpec { slot: MAIN, spec: font }], images
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => {
+                let tmp_dir = std.sys.temp_dir()
+                let (pid, nonce) = std.sys.Fs.temp_seed("hematex")
+                let wav = std.path.join_in(std.path.host_flavor(), tmp_dir, "bloodshot-hematex-${pid}-${nonce}.wav")
+                defer { std.sys.Fs.remove(wav) ?? () }
+                bloodshot.run_scene_cli(build_scene(wav)?, opts)
+            }
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("HemaTeX: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

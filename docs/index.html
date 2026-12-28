@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HemaTeX: KaTeX, rewritten in Blood</title>
+<meta name="description" content="The maths renderer of the web, rewritten in Blood. The same bytes in a fraction of the time. Check it in your own browser.">
+<meta property="og:title" content="HemaTeX: KaTeX, rewritten in Blood">
+<meta property="og:description" content="103,559 formulas from arXiv. The same bytes. 8× the speed.">
+<meta property="og:image" content="https://aryan-poonacha.github.io/hematex/card.png">
+<meta property="og:url" content="https://aryan-poonacha.github.io/hematex/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M16 2C10 12 6 16 6 21a10 10 0 0 0 20 0c0-5-4-9-10-19z' fill='%23b0101f'/></svg>">
+<link rel="stylesheet" href="katex/katex.min.css">
+<style>
+:root { --paper: #fbf8f3; --ink: #1d1514; --soft: #7a6c67; --line: #e4dcd2; --blood: #b0101f; --card: #fff; }
+@media (prefers-color-scheme: dark) { :root { --paper: #15100f; --ink: #f3ebe4; --soft: #a3938c; --line: #3a2d2a; --blood: #ff4d5a; --card: #1e1716; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.55 KaTeX_Main, "Times New Roman", serif; }
+main { max-width: 860px; margin: 0 auto; padding: 56px 20px 80px; }
+h1 { font-size: clamp(44px, 9vw, 84px); font-weight: 400; line-height: 1; margin: 0; }
+h1 .katex { font-size: 1em; }
+h1 b { color: var(--blood); font-weight: 400; }
+.lead { font-size: 23px; margin: 18px 0 34px; max-width: 34em; }
+textarea { width: 100%; min-height: 84px; padding: 14px 16px; font: 16px/1.5 KaTeX_Typewriter, ui-monospace, monospace; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px 10px 0 0; border-bottom: 0; resize: vertical; display: block; }
+textarea:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--blood); outline-offset: 2px; }
+#view { background: var(--card); border: 1px solid var(--line); min-height: 170px; display: grid; align-items: center; padding: 22px 16px; overflow-x: auto; font-size: 1.25em; }
+#view .katex-display { margin: 0; }
+#view.bad { color: var(--blood); font-size: 1em; }
+#proof { border: 1px solid var(--line); border-top: 0; border-radius: 0 0 10px 10px; padding: 10px 16px; color: var(--soft); min-height: 46px; font-variant-numeric: tabular-nums; }
+#proof b { color: var(--blood); font-weight: 400; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 0; }
+button { font: inherit; font-size: 16px; color: inherit; background: none; border: 1px solid var(--line); border-radius: 99px; padding: 6px 15px; cursor: pointer; min-height: 40px; }
+button:hover { border-color: var(--blood); }
+#go { background: var(--blood); border-color: var(--blood); color: var(--paper); font-size: 19px; padding: 9px 24px; }
+#go:disabled { opacity: .6; cursor: default; }
+h2 { font-weight: 400; font-size: 32px; margin: 64px 0 6px; }
+.lane { display: grid; grid-template-columns: 92px 1fr 96px; gap: 12px; align-items: center; margin: 14px 0; font-variant-numeric: tabular-nums; }
+.lane div:last-child { text-align: right; }
+.track { height: 26px; background: var(--line); border-radius: 5px; overflow: hidden; }
+.track i { display: block; height: 100%; width: 0; background: var(--soft); }
+#a i { background: var(--blood); }
+#verdict { font-size: 21px; min-height: 64px; margin-top: 16px; }
+video { width: 100%; border-radius: 10px; margin-top: 64px; display: block; background: #000; }
+footer { margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--soft); }
+a { color: var(--blood); }
+</style>
+</head>
+<body>
+<main>
+<h1 id="logo" aria-label="HemaTeX">HemaTeX</h1>
+<p class="lead">KaTeX draws the maths on much of the web. This is KaTeX rewritten in <a href="https://blood-lang.org">Blood</a>: the same bytes in a fraction of the time. Type something.</p>
+<textarea id="tex" spellcheck="false" autocapitalize="off" aria-label="TeX"></textarea>
+<div id="view" aria-live="off"></div>
+<div id="proof">Loading…</div>
+<div class="row" id="examples"></div>
+
+<h2>Do not take my word for it</h2>
+<p>Your browser renders 1,000 formulas from arXiv papers with both, and compares every byte.</p>
+<button id="go" disabled>Race them</button>
+<div class="lane" id="a"><div>HemaTeX</div><div class="track"><i></i></div><div></div></div>
+<div class="lane" id="b"><div>KaTeX</div><div class="track"><i></i></div><div></div></div>
+<div id="verdict"></div>
+
+<video controls preload="none" poster="card.png" src="hematex.mp4"></video>
+
+<footer>The full test covers 103,559 formulas, KaTeX's own test suite and 284,724 random ones. <a href="https://github.com/Aryan-Poonacha/hematex">Code, method and findings on GitHub</a>. KaTeX is by Khan Academy and contributors; HemaTeX is an independent port, under the same MIT licence. The formulas are from <a href="https://doi.org/10.5281/zenodo.56198">im2latex-100k</a>.</footer>
+</main>
+<script src="katex/katex.min.js"></script>
+<script type="module">
+import {load} from "./hematex.js";
+const $ = (id) => document.getElementById(id);
+const examples = {
+    "Gauss": "\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}",
+    "Maxwell": "\\begin{aligned}\n\\nabla\\cdot\\mathbf{E} &= \\frac{\\rho}{\\varepsilon_0} & \\nabla\\times\\mathbf{E} &= -\\frac{\\partial\\mathbf{B}}{\\partial t} \\\\\n\\nabla\\cdot\\mathbf{B} &= 0 & \\nabla\\times\\mathbf{B} &= \\mu_0\\mathbf{J} + \\mu_0\\varepsilon_0\\frac{\\partial\\mathbf{E}}{\\partial t}\n\\end{aligned}",
+    "Ramanujan": "\\frac{1}{\\pi} = \\frac{2\\sqrt{2}}{9801} \\sum_{k=0}^{\\infty} \\frac{(4k)!\\,(1103+26390k)}{(k!)^4\\,396^{4k}}",
+    "Matrix": "\\det\\begin{pmatrix} a & b & c \\\\ d & e & f \\\\ g & h & i \\end{pmatrix} = \\underbrace{aei + bfg + cdh}_{\\text{down}} - \\overbrace{ceg + bdi + afh}^{\\text{up}}",
+    "Diagram": "\\begin{CD}\nA @>f>> B \\\\\n@VgVV @VVhV \\\\\nC @>>k> D\n\\end{CD}",
+    "A mistake": "\\frac{1}{\\sqrt{2}",
+};
+const options = {displayMode: true};
+const attempt = (f, tex) => { try { return f(tex, options); } catch (e) { return "\u0000" + e.message; } };
+const theirs = (tex, o) => katex.renderToString(tex, {...o, strict: "ignore"});
+const render = await load("hematex.wasm");
+$("logo").innerHTML = render("\\textrm{\\textcolor{#b0101f}{Hema}\\TeX}".replace("#b0101f", matchMedia("(prefers-color-scheme: dark)").matches ? "#ff4d5a" : "#b0101f"));
+
+function show() {
+    const tex = $("tex").value;
+    const time = (f) => { let n = 0; const t = performance.now(); do { attempt(f, tex); n++; } while (performance.now() - t < 6); return (performance.now() - t) / n * 1000; };
+    const ours = attempt(render, tex), same = ours === attempt(theirs, tex);
+    $("view").className = ours[0] === "\u0000" ? "bad" : "";
+    if (ours[0] === "\u0000") $("view").textContent = ours.slice(1); else $("view").innerHTML = ours;
+    const a = time(render), b = time(theirs);
+    $("proof").innerHTML = `HemaTeX <b>${a.toFixed(0)} µs</b>, KaTeX ${b.toFixed(0)} µs. ${same ? `The same ${new Blob([ours]).size.toLocaleString("en")} bytes.` : "<b>Not the same: please report this formula.</b>"}`;
+}
+for (const [name, tex] of Object.entries(examples)) {
+    const b = document.createElement("button");
+    b.textContent = name;
+    b.onclick = () => { $("tex").value = tex; show(); };
+    $("examples").append(b);
+}
+// Both get to warm up, so that the times below are fair to KaTeX's JIT compiler.
+for (let i = 0; i < 40; i++) for (const tex of Object.values(examples)) { attempt(render, tex); attempt(theirs, tex); }
+$("tex").value = examples.Ramanujan;
+$("tex").oninput = show;
+show();
+
+$("go").disabled = false;
+$("go").onclick = async () => {
+    $("go").disabled = true;
+    $("verdict").textContent = "";
+    const formulas = await (await fetch("formulas.json")).json();
+    const lanes = [["a", render], ["b", theirs]].map(([id, f]) => ({f, bar: $(id).querySelector("i"), out: $(id).lastElementChild, ms: 0, done: [], id}));
+    for (const l of lanes) { l.bar.style.width = "0"; l.out.textContent = ""; for (const t of formulas.slice(0, 200)) attempt(l.f, t); }
+    // In turns, a few formulas each, so that both see the same machine.
+    for (let i = 0; i < formulas.length; i += 20) {
+        for (const l of lanes) {
+            const t = performance.now();
+            for (const tex of formulas.slice(i, i + 20)) l.done.push(attempt(l.f, tex));
+            l.ms += performance.now() - t;
+        }
+        const most = Math.max(...lanes.map(l => l.ms));
+        for (const l of lanes) { l.bar.style.width = `${l.ms / most * 100}%`; l.out.textContent = `${l.ms.toFixed(0)} ms`; }
+        await new Promise(requestAnimationFrame);
+    }
+    const [a, b] = lanes, same = a.done.filter((s, i) => s === b.done[i]).length;
+    const bytes = new Blob(a.done).size;
+    $("verdict").innerHTML = `${same.toLocaleString("en")} of ${formulas.length.toLocaleString("en")} identical, all ${(bytes / 1e6).toFixed(1)} MB. HemaTeX took ${(a.ms / b.ms * 100).toFixed(0)}% of the time: <span style="color:var(--blood)">${(b.ms / a.ms).toFixed(1)}× as fast</span> on this device.`;
+    $("go").disabled = false;
+};
+</script>
+</body>
+</html>

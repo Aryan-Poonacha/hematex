@@ -1,0 +1,56 @@
+/// What KaTeX 0.19.4 gives for a few formulas. The real test is tools/check.sh, which compares hundreds of thousands.
+namespace hematex
+
+test "renders x^2" {
+    assert hematex.render("x^2", hematex.Settings { output: .Html })? ==
+        "<span class=\"katex\"><span class=\"katex-html\" aria-hidden=\"true\"><span class=\"katex-base\"><span class=\"katex-strut\" style=\"height:0.8141em;\"></span><span class=\"mord\"><span class=\"mord mathnormal\">x</span><span class=\"msupsub\"><span class=\"vlist-t\"><span class=\"vlist-r\"><span class=\"vlist\" style=\"height:0.8141em;\"><span style=\"top:-3.063em;margin-right:0.05em;\"><span class=\"pstrut\" style=\"height:2.7em;\"></span><span class=\"katex-sizing reset-size6 size3 mtight\"><span class=\"mord mtight\">2</span></span></span></span></span></span></span></span></span></span></span>"
+}
+
+test "renders \\frac{1}{2}" {
+    assert hematex.render("\\frac{1}{2}", hematex.Settings { output: .Mathml })? ==
+        "<span class=\"katex\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics><mrow><mfrac><mn>1</mn><mn>2</mn></mfrac></mrow><annotation encoding=\"application/x-tex\">\\frac{1}{2}</annotation></semantics></math></span>"
+}
+
+test "renders \\begin{pmatrix}a&b\\end{pmatrix}" {
+    assert hematex.render("\\begin{pmatrix}a&b\\end{pmatrix}", hematex.Settings { output: .Mathml })? ==
+        "<span class=\"katex\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics><mrow><mo fence=\"true\">(</mo><mtable rowspacing=\"0.16em\" columnalign=\"center center\" columnspacing=\"1em\"><mtr><mtd><mstyle scriptlevel=\"0\" displaystyle=\"false\"><mi>a</mi></mstyle></mtd><mtd><mstyle scriptlevel=\"0\" displaystyle=\"false\"><mi>b</mi></mstyle></mtd></mtr></mtable><mo fence=\"true\">)</mo></mrow><annotation encoding=\"application/x-tex\">\\begin{pmatrix}a&amp;b\\end{pmatrix}</annotation></semantics></math></span>"
+}
+
+test "renders \\def\\f#1{#1!}\\f x" {
+    assert hematex.render("\\def\\f#1{#1!}\\f x", hematex.Settings { output: .Mathml })? ==
+        "<span class=\"katex\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><semantics><mrow><mi>x</mi><mo stretchy=\"false\">!</mo></mrow><annotation encoding=\"application/x-tex\">\\def\\f#1{#1!}\\f x</annotation></semantics></math></span>"
+}
+
+test "renders \\sqrt{2}" {
+    assert hematex.render("\\sqrt{2}", hematex.Settings { output: .Html, display: true })? ==
+        "<span class=\"katex-display\"><span class=\"katex\"><span class=\"katex-html\" aria-hidden=\"true\"><span class=\"katex-base\"><span class=\"katex-strut\" style=\"height:1.04em;vertical-align:-0.0839em;\"></span><span class=\"mord sqrt\"><span class=\"vlist-t vlist-t2\"><span class=\"vlist-r\"><span class=\"vlist\" style=\"height:0.9561em;\"><span class=\"svg-align\" style=\"top:-3em;\"><span class=\"pstrut\" style=\"height:3em;\"></span><span class=\"mord\" style=\"padding-left:0.833em;\"><span class=\"mord\">2</span></span></span><span style=\"top:-2.9161em;\"><span class=\"pstrut\" style=\"height:3em;\"></span><span class=\"hide-tail\" style=\"min-width:0.853em;height:1.08em;\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400em\" height=\"1.08em\" viewBox=\"0 0 400000 1080\" preserveAspectRatio=\"xMinYMin slice\"><path d=\"M95,702\nc-2.7,0,-7.17,-2.7,-13.5,-8c-5.8,-5.3,-9.5,-10,-9.5,-14\nc0,-2,0.3,-3.3,1,-4c1.3,-2.7,23.83,-20.7,67.5,-54\nc44.2,-33.3,65.8,-50.3,66.5,-51c1.3,-1.3,3,-2,5,-2c4.7,0,8.7,3.3,12,10\ns173,378,173,378c0.7,0,35.3,-71,104,-213c68.7,-142,137.5,-285,206.5,-429\nc69,-144,104.5,-217.7,106.5,-221\nl0 -0\nc5.3,-9.3,12,-14,20,-14\nH400000v40H845.2724\ns-225.272,467,-225.272,467s-235,486,-235,486c-2.7,4.7,-9,7,-19,7\nc-6,0,-10,-1,-12,-3s-194,-422,-194,-422s-65,47,-65,47z\nM834 80h400000v40h-400000z\"/></svg></span></span></span><span class=\"vlist-s\">​</span></span><span class=\"vlist-r\"><span class=\"vlist\" style=\"height:0.0839em;\"><span></span></span></span></span></span></span></span></span></span>"
+}
+
+priv fn message(tex: str) -> str {
+    hematex.render(tex, hematex.Settings {}) catch { ParseError { message, .. } => message.clone() }
+}
+
+test "says what is wrong and where" {
+    assert message("\\frac{1}") == "KaTeX parse error: Unexpected end of input in a macro argument, expected '}' at end of input: \\frac{1}"
+    assert message("x^2^3") == "KaTeX parse error: Double superscript at position 4: x^2^̲3"
+    assert message("\\foo") == "KaTeX parse error: Undefined control sequence: \\foo at position 1: \\̲f̲o̲o̲"
+    assert message("{a") == "KaTeX parse error: Expected '}', got 'EOF' at end of input: {a"
+    assert message("\\left(x") == "KaTeX parse error: Expected '\\right', got 'EOF' at end of input: \\left(x"
+    assert message("\\begin{matrix}a\\end{pmatrix}") == "KaTeX parse error: Mismatch: \\begin{matrix} matched by \\end{pmatrix} at position 16: \\begin{matrix}a\\̲e̲n̲d̲{pmatrix}"
+}
+
+test "a renderer starts afresh with each formula" {
+    let r = Renderer.new(Settings { output: .Mathml })
+    let first = std.bytes.Bytes.new()
+    r.render_into("\\gdef\\a{b}\\a", mut first)?
+    let failed = false
+    let second = std.bytes.Bytes.new()
+    r.render_into("\\a", mut second) catch { ParseError { .. } => { failed = true } }
+    assert failed && second.len() == 0
+}
+
+test "deep nesting is an error, not a crash" {
+    let tex: str = ""
+    for _ in 0..100000 { tex.push("{") }
+    assert message(tex) == "KaTeX parse error: Too deeply nested"
+}

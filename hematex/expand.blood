@@ -1,0 +1,622 @@
+/// TeX's gullet: takes tokens from the input and replaces macros by what they stand for.
+namespace hematex
+
+const N_MACROS: u32 = MACRO_KIND.len().to_u32()
+
+// ---- Tokens ----
+
+priv fn Ctx.lex(mut c: Ctx) -> Token fails { ParseError } {
+    loop {
+        let at = c.pos
+        let x = scan(c.src, at)
+        let loc = Loc { from: at.to_u32(), to: x.next.to_u32(), src: SRC_INPUT }
+        c.pos = x.next
+        if x.kind is .Space { return Token { name: ' ', loc } }
+        if x.kind is .End { return Token { name: S_EOF, loc } }
+        if x.kind is .ControlSpace { return Token { name: C_space, loc } }
+        if x.kind is .Bad {
+            let ch = char_at(c.src, at)
+            let shown: str = c.src[at..at + ch.len].clone()
+            fail c.error("Unexpected character: '$shown'", Loc { from: loc.from, to: loc.from + ch.len.to_u32(), src: SRC_INPUT })
+        }
+        let name = c.names.intern(c.src[at..x.to])
+        if name != '%' || c.percent != 14 { return Token { name, loc } }
+        // A comment runs to the end of its line.
+        let i = x.next
+        while i < c.src.len() && c.src.byte(i) != '\n' { i += 1 }
+        if i == c.src.len() {
+            c.pos = i
+            c.strict("% comment has no terminating newline; LaTeX would fail because of commenting the end of math mode (e.g. $$)", "commentAtEnd", Loc {})?
+        } else {
+            c.pos = i + 1
+        }
+    }
+}
+
+pub fn Ctx.future(mut c: Ctx) -> Token fails { ParseError } {
+    if c.stack.len() == 0 {
+        let t = c.lex()?
+        c.stack.push(t)
+    }
+    c.stack[c.stack.len() - 1]
+}
+
+pub fn Ctx.pop_token(mut c: Ctx) -> Token fails { ParseError } {
+    if c.stack.len() == 0 { return c.lex()? }
+    let last = c.stack.len() - 1
+    let t = c.stack[last]
+    c.stack.truncate(last)
+    t
+}
+
+pub fn Ctx.skip_space_tokens(mut c: Ctx) fails { ParseError } {
+    while c.future()?.name == ' ' { c.stack.truncate(c.stack.len() - 1) }
+}
+
+/// Splits a text into tokens at the end of `toks`, last token first. `name` is the text.
+pub fn Ctx.lex_name(mut c: Ctx, name: u32) -> Run fails { ParseError } {
+    let start = c.toks.len()
+    let at: u64 = 0
+    loop {
+        let x = scan(c.names.text(name), at)
+        let loc = Loc { from: at.to_u32(), to: x.next.to_u32(), src: name }
+        if x.kind is .End { break }
+        if x.kind is .Bad { fail c.error("Unexpected character: '${c.s(name)}'", loc) }
+        let id: u32 = ' '
+        if x.kind is .ControlSpace {
+            id = C_space
+        } else if x.kind is .Text {
+            let word: str = std.text.from_utf8_lossy(c.names.text(name)[at..x.to])
+            id = c.names.intern(word)
+        }
+        if id == '%' {
+            let text = c.names.text(name)
+            let i = x.next
+            while i < text.len() && text[i] != '\n' { i += 1 }
+            at = if i < text.len() { i + 1 } else { i }
+            continue
+        }
+        c.toks.push(Token { name: id, loc })
+        at = x.next
+    }
+    c.reverse(start)
+    Run { start: start.to_u32(), len: (c.toks.len() - start).to_u32() }
+}
+
+pub fn Ctx.reverse(mut c: Ctx, from: u64) {
+    let i = from
+    let j = c.toks.len()
+    while i + 1 < j {
+        j -= 1
+        let t = c.toks[i]
+        c.toks[i] = c.toks[j]
+        c.toks[j] = t
+        i += 1
+    }
+}
+
+priv fn Ctx.push_run(mut c: Ctx, r: Run) {
+    for i in 0..r.len { c.stack.push(c.toks[r.start + i]) }
+}
+
+/// Moves a run to the storage that lasts as long as the definitions.
+pub fn Ctx.keep(mut c: Ctx, r: Run) -> Run {
+    let start = c.def_toks.len().to_u32()
+    for i in 0..r.len { c.def_toks.push(c.toks[r.start + i]) }
+    Run { start, len: r.len }
+}
+
+// ---- Definitions ----
+
+/// The definition of a name: 0 none, below N_MACROS built in, else `defs`.
+@inline
+pub fn Ctx.macro_of(c: Ctx, name: u32) -> u32 {
+    if name.to_u64() < c.over.len() && c.over[name] != 0 { return c.over[name] }
+    if name < N_NAMES { SYM_MACRO[name].to_u32() } else { 0 }
+}
+
+pub fn Ctx.begin_group(mut c: Ctx) { c.groups.push(c.undo.len().to_u32()) }
+
+pub fn Ctx.end_group(mut c: Ctx) {
+    let mark = c.groups[c.groups.len() - 1].to_u64()
+    c.groups.truncate(c.groups.len() - 1)
+    while c.undo.len() > mark {
+        let u = c.undo[c.undo.len() - 1]
+        c.undo.truncate(c.undo.len() - 1)
+        c.over[u.name] = u.old
+    }
+}
+
+/// `value` 0 removes the definition.
+pub fn Ctx.set_macro(mut c: Ctx, name: u32, value: u32, global: bool) {
+    while c.over.len() <= name.to_u64() { c.over.push(0) }
+    if global {
+        // Leaving any group must no longer restore what was there before.
+        for u in mut c.undo {
+            if u.name == name { u.old = value }
+        }
+    } else {
+        c.undo.push(Undo { name, old: c.over[name] })
+    }
+    c.over[name] = value
+    c.touched.push(name)
+}
+
+pub fn Ctx.define(mut c: Ctx, name: u32, d: Definition, global: bool) {
+    c.defs.push(d)
+    c.set_macro(name, N_MACROS + (c.defs.len() - 1).to_u32(), global)
+}
+
+pub fn Ctx.is_defined(c: Ctx, name: u32) -> bool {
+    c.macro_of(name) != 0 || function_of(name) != 0 || symbol(.Math, name) != 0 || symbol(.Text, name) != 0
+        || is_implicit(name)
+}
+
+pub fn is_implicit(name: u32) -> bool { name == '^' || name == '_' || name == C_limits || name == C_nolimits }
+
+pub fn Ctx.is_expandable(c: Ctx, name: u32) -> bool {
+    let d = c.macro_of(name)
+    if d >= N_MACROS { return !c.defs[d - N_MACROS].unexpandable }
+    if d != 0 { return true }
+    let f = function_of(name)
+    f != 0 && FN_FLAGS[f] & 16 == 0
+}
+
+// ---- Arguments ----
+
+@derive(Copy)
+pub struct Arg { toks: Run, start: Token, end: Token }
+
+/// Reads a macro argument onto the end of `toks`, last token first. With `delims` it ends at those
+/// names, otherwise it is one token or one group.
+pub fn Ctx.consume_arg(mut c: Ctx, delims: List) -> Arg fails { ParseError } {
+    let from = c.toks.len()
+    if delims.len == 0 { c.skip_space_tokens()? }
+    let start = c.future()?
+    let depth: i64 = 0
+    let matched: u32 = 0
+    let tok = start
+    loop {
+        tok = c.pop_token()?
+        c.toks.push(tok)
+        if tok.name == '{' {
+            depth += 1
+        } else if tok.name == '}' {
+            depth -= 1
+            if depth == -1 { fail c.error("Extra }", tok.loc) }
+        } else if tok.name == S_EOF {
+            let want = if delims.len > 0 { c.s(c.at(delims, matched)) } else { "}" }
+            fail c.error("Unexpected end of input in a macro argument, expected '$want'", tok.loc)
+        }
+        if delims.len > 0 {
+            let d = c.at(delims, matched)
+            if (depth == 0 || (depth == 1 && d == '{')) && tok.name == d {
+                matched += 1
+                if matched == delims.len {
+                    c.toks.truncate(c.toks.len() - matched.to_u64())
+                    break
+                }
+            } else {
+                matched = 0
+            }
+        } else if depth == 0 {
+            break
+        }
+    }
+    let n = c.toks.len() - from
+    let start_at = from
+    if start.name == '{' && n > 0 && c.toks[c.toks.len() - 1].name == '}' {
+        c.toks.truncate(c.toks.len() - 1)
+        start_at += 1
+    }
+    c.reverse(start_at)
+    Arg { toks: Run { start: start_at.to_u32(), len: (c.toks.len() - start_at).to_u32() }, start, end: tok }
+}
+
+/// Puts an argument back on the stack, closed by an EOF, and gives the place it came from.
+pub fn Ctx.scan_argument(mut c: Ctx, optional: bool) -> Option<Loc> fails { ParseError } {
+    let mark = c.toks.len()
+    let arg: Arg = if optional {
+        c.skip_space_tokens()?
+        if c.future()?.name != '[' { return .None }
+        let start = c.pop_token()?
+        let close = c.list([']'])
+        Arg { start, ..c.consume_arg(close)? }
+    } else {
+        c.consume_arg(List {})?
+    }
+    c.stack.push(Token { name: S_EOF, loc: arg.end.loc })
+    c.push_run(arg.toks)
+    c.toks.truncate(mark)
+    .Some(Loc.join(arg.start.loc, arg.end.loc))
+}
+
+pub fn Loc.join(a: Loc, b: Loc) -> Loc {
+    if a.src == 0 || a.src != b.src { Loc {} } else { Loc { from: a.from, to: b.to, src: a.src } }
+}
+
+// ---- Expansion ----
+
+/// What a macro turns into: tokens in `toks`, or a definition that still wants its arguments.
+@derive(Copy)
+priv enum Expansion {
+    Toks(Run)
+    Body { id: u32 }
+}
+
+priv fn Ctx.count(mut c: Ctx, n: u64) fails { ParseError } {
+    c.expansions += n
+    if c.expansions > c.set.max_expand {
+        fail c.plain_error("Too many expansions: infinite loop or need to increase maxExpand setting")
+    }
+}
+
+/// Expands the next token once. False if there is nothing to expand; then it is on the stack again.
+pub fn Ctx.expand_once(mut c: Ctx, expandable_only: bool) -> bool fails { ParseError } {
+    let top = c.pop_token()?
+    let d: u32 = if top.noexpand || (top.name == '%' && c.percent != 13) || (top.name == '~' && c.tilde != 13) {
+        0
+    } else {
+        c.macro_of(top.name)
+    }
+    if d == 0 || (expandable_only && d >= N_MACROS && c.defs[d - N_MACROS].unexpandable) {
+        if expandable_only && d == 0 && c.names.text(top.name).starts_with(b"\\") && !c.is_defined(top.name) {
+            fail c.plain_error("Undefined control sequence: ${c.s(top.name)}")
+        }
+        c.stack.push(top)
+        return false
+    }
+    let mark = c.toks.len()
+    let x: Expansion = if d >= N_MACROS {
+        if c.defs[d - N_MACROS].middle { .Toks(c.run_middle(d - N_MACROS)?) } else { .Body { id: d } }
+    } else if MACRO_KIND[d] != 0 {
+        c.run_macro(MACRO_KIND[d])?
+    } else {
+        .Body { id: d }
+    }
+    c.count(1)?
+    match x {
+        .Toks(r) => c.push_run(r)
+        .Body { id } => if id >= N_MACROS { c.expand_definition(c.defs[id - N_MACROS])? } else { c.expand_builtin(id)? }
+    }
+    c.toks.truncate(mark)
+    true
+}
+
+priv fn builtin_token(id: u32, i: u32) -> Token {
+    let k = MACRO_START[id].to_u32() + i
+    Token {
+        name: TOKEN_NAME[k].to_u32()
+        loc: Loc { from: TOKEN_FROM[k].to_u32(), to: TOKEN_TO[k].to_u32(), src: MACRO_SRC[id].to_u32() }
+    }
+}
+
+priv fn Ctx.expand_builtin(mut c: Ctx, id: u32) fails { ParseError } {
+    let n = (MACRO_START[id + 1] - MACRO_START[id]).to_u32()
+    let args = MACRO_ARGS[id].to_u32()
+    if args == 0 {
+        for i in 0..n { c.stack.push(builtin_token(id, i)) }
+        return
+    }
+    let body = Run { start: c.toks.len().to_u32(), len: n }
+    for i in 0..n { c.toks.push(builtin_token(id, i)) }
+    c.paste(body, args, List {}, false)?
+}
+
+priv fn Ctx.expand_definition(mut c: Ctx, d: Definition) fails { ParseError } {
+    let body = Run { start: c.toks.len().to_u32(), len: d.toks.len }
+    for i in 0..d.toks.len { c.toks.push(c.def_toks[d.toks.start + i]) }
+    if d.args == 0 && !d.has_delims { c.push_run(body) } else { c.paste(body, d.args, d.delims, d.has_delims)? }
+}
+
+/// Reads the arguments and pushes the body with them in place of #1 to #9.
+priv fn Ctx.paste(mut c: Ctx, body: Run, args: u32, delims: List, has_delims: bool) fails { ParseError } {
+    let at: u32 = 0
+    if has_delims {
+        let n = c.at(delims, 0)
+        for i in 0..n {
+            let t = c.pop_token()?
+            if c.at(delims, i + 1) != t.name { fail c.error("Use of the macro doesn't match its definition", t.loc) }
+        }
+        at = n + 1
+    }
+    let got: [Run; 9] = [Run {}, Run {}, Run {}, Run {}, Run {}, Run {}, Run {}, Run {}, Run {}]
+    for i in 0..args {
+        let stop = List {}
+        if has_delims {
+            let n = c.at(delims, at)
+            stop = delims.part(at + 1, at + 1 + n)
+            at += n + 1
+        }
+        let r = c.consume_arg(stop)?.toks
+        if i < 9 { got[i] = r }
+    }
+    if args == 0 {
+        c.push_run(body)
+        return
+    }
+    let from = c.toks.len()
+    let i = body.len
+    while i > 0 {
+        i -= 1
+        let t = c.toks[body.start + i]
+        if t.name != '#' {
+            c.toks.push(t)
+            continue
+        }
+        if i == 0 { fail c.error("Incomplete placeholder at end of macro body", t.loc) }
+        i -= 1
+        t = c.toks[body.start + i]
+        if t.name == '#' {
+            c.toks.push(t)
+        } else if t.name >= '1' && t.name <= '9' && t.name - '1' < args {
+            let r = got[t.name - '1']
+            let j = r.len
+            while j > 0 {
+                j -= 1
+                let a = c.toks[r.start + j]
+                c.toks.push(a)
+            }
+        } else {
+            fail c.error("Not a valid argument number", t.loc)
+        }
+    }
+    let j = c.toks.len()
+    while j > from {
+        j -= 1
+        c.stack.push(c.toks[j])
+    }
+}
+
+pub fn Ctx.expand_next(mut c: Ctx) -> Token fails { ParseError } {
+    while c.expand_once(false)? {}
+    let t = c.pop_token()?
+    if t.relax { t.name = C_relax }
+    t
+}
+
+/// Expands tokens (last first) until only unexpandable ones are left, which come out in reading order.
+pub fn Ctx.expand_tokens(mut c: Ctx, toks: Run) -> Run fails { ParseError } {
+    let floor = c.stack.len()
+    c.push_run(toks)
+    let out: Vec<Token> = []
+    while c.stack.len() > floor {
+        if !c.expand_once(true)? {
+            let t = c.pop_token()?
+            if t.relax {
+                t.noexpand = false
+                t.relax = false
+            }
+            out.push(t)
+        }
+    }
+    c.count(out.len())?
+    let start = c.toks.len().to_u32()
+    for t in out { c.toks.push(t) }
+    Run { start, len: out.len().to_u32() }
+}
+
+/// The full expansion of a macro as text, for \arraystretch.
+pub fn Ctx.macro_text(mut c: Ctx, name: u32) -> Option<str> fails { ParseError } {
+    if c.macro_of(name) == 0 { return .None }
+    let mark = c.toks.len()
+    c.toks.push(Token { name })
+    let r = c.expand_tokens(Run { start: mark.to_u32(), len: 1 })?
+    let s: str = ""
+    for i in 0..r.len { s.push(c.s(c.toks[r.start + i].name)) }
+    c.toks.truncate(mark)
+    .Some(s)
+}
+
+// ---- Macros that compute ----
+
+priv fn Ctx.one(mut c: Ctx, t: Token) -> Expansion {
+    c.toks.push(t)
+    .Toks(Run { start: (c.toks.len() - 1).to_u32(), len: 1 })
+}
+
+priv fn space_after_dots(t: u32) -> bool {
+    match t {
+        ')' | ']' | '$' | ';' | '.' | ',' => true
+        C_rbrack | C_rbrace2 | C_rbrace | C_rangle | C_rceil | C_rfloor | C_rgroup | C_rmoustache => true
+        C_right | C_bigr | C_biggr | C_Bigr | C_Biggr => true
+        _ => false
+    }
+}
+
+/// Which dots \dots becomes before a token.
+priv fn Ctx.dots_before(c: Ctx, t: u32) -> u32 {
+    match t {
+        ',' => return B_dotsc
+        C_DOTSI | C_int | C_oint | C_iint | C_iiint | C_iiiint | C_idotsint => return B_dotsi
+        C_DOTSX => return B_dotsx
+        '+' | '=' | '<' | '>' | '-' | '*' | ':' => return B_dotsb
+        C_DOTSB | C_coprod | C_bigvee | C_bigwedge | C_biguplus | C_bigcap | C_bigcup | C_prod | C_sum => return B_dotsb
+        C_bigotimes | C_bigoplus | C_bigodot | C_bigsqcup | C_And | C_longrightarrow | C_Longrightarrow => return B_dotsb
+        C_longleftarrow | C_Longleftarrow | C_longleftrightarrow | C_Longleftrightarrow | C_mapsto => return B_dotsb
+        C_longmapsto | C_hookrightarrow | C_doteq | C_mathbin | C_mathrel | C_relbar | C_Relbar => return B_dotsb
+        C_xrightarrow | C_xleftarrow => return B_dotsb
+        _ => {}
+    }
+    if c.names.text(t).starts_with(b"\\not") { return B_dotsb }
+    let info = symbol(.Math, t)
+    if info != 0 && (symbol_group(info) == G_BIN || symbol_group(info) == G_REL) { B_dotsb } else { B_dotso }
+}
+
+priv fn digit_value(t: u32) -> u32 {
+    if t >= '0' && t <= '9' { t - '0' }
+    else if t >= 'a' && t <= 'f' { t - 'a' + 10 }
+    else if t >= 'A' && t <= 'F' { t - 'A' + 10 }
+    else { 99 }
+}
+
+priv fn Ctx.run_macro(mut c: Ctx, kind: u8) -> Expansion fails { ParseError } {
+    match kind {
+        M_noexpand => {
+            let t = c.pop_token()?
+            if c.is_expandable(t.name) {
+                t.noexpand = true
+                t.relax = true
+            }
+            c.one(t)
+        }
+        M_expandafter => {
+            let t = c.pop_token()?
+            c.expand_once(true)?
+            c.one(t)
+        }
+        M__firstoftwo | M__secondoftwo | M_TextOrMath => {
+            let a = c.consume_arg(List {})?.toks
+            let b = c.consume_arg(List {})?.toks
+            let first = if kind == M_TextOrMath { c.mode == .Text } else { kind == M__firstoftwo }
+            .Toks(if first { a } else { b })
+        }
+        M__ifnextchar => {
+            let what = c.consume_arg(List {})?.toks
+            let yes = c.consume_arg(List {})?.toks
+            let no = c.consume_arg(List {})?.toks
+            c.skip_space_tokens()?
+            let next = c.future()?
+            .Toks(if what.len == 1 && c.toks[what.start].name == next.name { yes } else { no })
+        }
+        M_char => c.run_char()?
+        M_newcommand => c.run_newcommand(false, true, false)?
+        M_renewcommand => c.run_newcommand(true, false, false)?
+        M_providecommand => c.run_newcommand(true, true, true)?
+        M_message | M_errmessage => {
+            c.consume_arg(List {})?
+            .Body { id: B_empty }
+        }
+        M_show => {
+            c.pop_token()?
+            .Body { id: B_empty }
+        }
+        M_dots => {
+            c.expand_once(false)?
+            let next = c.future()?
+            .Body { id: c.dots_before(next.name) }
+        }
+        M_dotso => .Body { id: if space_after_dots(c.future()?.name) { B_ldots_space } else { B_ldots } }
+        M_dotsc => {
+            let t = c.future()?.name
+            .Body { id: if t != ',' && space_after_dots(t) { B_ldots_space } else { B_ldots } }
+        }
+        M_cdots => .Body { id: if space_after_dots(c.future()?.name) { B_cdots_space } else { B_cdots } }
+        M_tag_literal => {
+            if c.macro_of(C_df_tag) != 0 { fail c.plain_error("Multiple \\tag") }
+            .Body { id: B_tag }
+        }
+        M_bra_ket => c.run_braket(false)?
+        _ => c.run_braket(true)?
+    }
+}
+
+priv fn Ctx.run_char(mut c: Ctx) -> Expansion fails { ParseError } {
+    let t = c.pop_token()?
+    let base: u32 = 10
+    let number: u64 = 0
+    if t.name == '`' {
+        t = c.pop_token()?
+        base = 0
+        let text = c.names.text(t.name)
+        if text[0] == '\\' {
+            number = if text.len() > 1 { first_unit(char_at(text, 1).cp).to_u64() } else { 0 }
+        } else if t.name == S_EOF {
+            fail c.plain_error("\\char` missing argument")
+        } else {
+            number = c.names.unit(t.name).to_u64()
+        }
+    } else if t.name == '\'' {
+        base = 8
+        t = c.pop_token()?
+    } else if t.name == '"' {
+        base = 16
+        t = c.pop_token()?
+    }
+    if base != 0 {
+        let v = digit_value(t.name)
+        if v >= base { fail c.plain_error("Invalid base-$base digit ${c.s(t.name)}") }
+        number = v.to_u64()
+        loop {
+            let next = digit_value(c.future()?.name)
+            if next >= base { break }
+            // Far beyond the last character, so the exact value no longer matters.
+            if number < 0x100000000 { number = number * base.to_u64() + next.to_u64() }
+            let _ = c.pop_token()?
+        }
+    }
+    let name = c.name("\\@char{$number}")
+    .Toks(c.lex_name(name)?)
+}
+
+priv fn Ctx.run_newcommand(mut c: Ctx, exists_ok: bool, new_ok: bool, skip_existing: bool) -> Expansion fails { ParseError } {
+    let arg = c.consume_arg(List {})?.toks
+    if arg.len != 1 { fail c.plain_error("\\newcommand's first argument must be a macro name") }
+    let name = c.toks[arg.start].name
+    let exists = c.is_defined(name)
+    let shown = c.s(name)
+    if exists && !exists_ok {
+        fail c.plain_error("\\newcommand{$shown} attempting to redefine $shown; use \\renewcommand")
+    }
+    if !exists && !new_ok {
+        fail c.plain_error("\\renewcommand{$shown} when command $shown does not yet exist; use \\newcommand")
+    }
+    let args: u32 = 0
+    arg = c.consume_arg(List {})?.toks
+    if arg.len == 1 && c.toks[arg.start].name == '[' {
+        let text: str = ""
+        let t = c.expand_next()?
+        while t.name != ']' && t.name != S_EOF {
+            text.push(c.s(t.name))
+            t = c.expand_next()?
+        }
+        args = (std.num.parse_u64(text.trim()) catch { _ => fail c.plain_error("Invalid number of arguments: $text") }).to_u32()
+        arg = c.consume_arg(List {})?.toks
+    }
+    if !(exists && skip_existing) {
+        let toks = c.keep(arg)
+        c.define(name, Definition { toks, args }, false)
+    }
+    .Body { id: B_empty }
+}
+
+/// \Braket, \Set and \set: `|` inside the argument becomes a \middle bar, for \Set only the first one.
+priv fn Ctx.run_braket(mut c: Ctx, once: bool) -> Expansion fails { ParseError } {
+    let left = c.consume_arg(List {})?.toks
+    let middle = c.consume_arg(List {})?.toks
+    let doubled = c.consume_arg(List {})?.toks
+    let right = c.consume_arg(List {})?.toks
+    let d = Definition { toks: c.keep(middle), doubled: c.keep(doubled), middle: true, once, old_bar: c.macro_of('|'), old_double: c.macro_of(C_bar2) }
+    c.begin_group()
+    c.define('|', d, false)
+    if doubled.len > 0 { c.define(C_bar2, Definition { is_double: true, ..d }, false) }
+    let arg = c.consume_arg(List {})?.toks
+    let start = c.toks.len().to_u32()
+    for r in [right, arg, left] {
+        for i in 0..r.len {
+            let t = c.toks[r.start + i]
+            c.toks.push(t)
+        }
+    }
+    let r = c.expand_tokens(Run { start, len: right.len + arg.len + left.len })?
+    c.end_group()
+    c.reverse(r.start.to_u64())
+    .Toks(r)
+}
+
+priv fn Ctx.run_middle(mut c: Ctx, id: u32) -> Run fails { ParseError } {
+    let d = c.defs[id]
+    if d.once {
+        c.set_macro('|', d.old_bar, false)
+        if d.doubled.len > 0 { c.set_macro(C_bar2, d.old_double, false) }
+    }
+    let double = d.is_double
+    if !double && d.doubled.len > 0 && c.future()?.name == '|' {
+        c.pop_token()?
+        double = true
+    }
+    let from = if double { d.doubled } else { d.toks }
+    let start = c.toks.len().to_u32()
+    for i in 0..from.len { c.toks.push(c.def_toks[from.start + i]) }
+    Run { start, len: from.len }
+}

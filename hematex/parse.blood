@@ -1,0 +1,742 @@
+/// TeX's stomach: turns tokens into a tree of nodes.
+namespace hematex
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Internal, Ordgroup, Textord, Mathord, Atom, Spacing, AccentToken, OpToken,
+    Infix, Color, Text, Styling, Sizing, Font, Supsub, Op, Operatorname, Accent, AccentUnder, XArrow, HorizBrace,
+    Mclass, Genfrac, Sqrt, Leftright, LeftrightRight, Middle, Delimsizing, Array, Environment, Raw, SizeArg, Url,
+    ColorToken, Cr, Kern, Lap, Mathchoice, Overline, Underline, Phantom, Vphantom, Hbox, Htmlmathml, Href, Html,
+    Includegraphics, Raisebox, Reflectbox, Rule, Smash, Vcenter, Verb, Pmb, Cdlabel, Cdlabelparent, Tag, Enclose,
+}
+
+/// One shape for all nodes. Every kind uses `mode` and `loc`, and the fields its function in
+/// functions.blood fills.
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    mode: Mode = .Math
+    /// Text, label, font, colour or class.
+    name: u32 = 0
+    name2: u32 = 0
+    name3: u32 = 0
+    body: List = List {}
+    /// Child nodes, sizes or an array.
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    /// Style 0..3, size 1..11 or atom family.
+    level: u8 = 0
+    x: bool = false
+    y: bool = false
+    z: bool = false
+    w: bool = false
+    loc: Loc = Loc {}
+}
+
+pub fn Ctx.node(mut c: Ctx, n: Node) -> u32 {
+    c.nodes.push(n)
+    (c.nodes.len() - 1).to_u32()
+}
+
+/// KaTeX's name for a kind, for its messages.
+pub fn Kind.text(k: Kind) -> str {
+    match k {
+        .Internal => "internal", .Ordgroup => "ordgroup", .Textord => "textord", .Mathord => "mathord", .Atom => "atom"
+        .Spacing => "spacing", .AccentToken => "accent-token", .OpToken => "op-token", .Infix => "infix", .Color => "color"
+        .Text => "text", .Styling => "styling", .Sizing => "sizing", .Font => "font", .Supsub => "supsub", .Op => "op"
+        .Operatorname => "operatorname", .Accent => "accent", .AccentUnder => "accentUnder", .XArrow => "xArrow"
+        .HorizBrace => "horizBrace", .Mclass => "mclass", .Genfrac => "genfrac", .Sqrt => "sqrt", .Leftright => "leftright"
+        .LeftrightRight => "leftright-right", .Middle => "middle", .Delimsizing => "delimsizing", .Array => "array"
+        .Environment => "environment", .Raw => "raw", .SizeArg => "size", .Url => "url", .ColorToken => "color-token"
+        .Cr => "cr", .Kern => "kern", .Lap => "lap", .Mathchoice => "mathchoice", .Overline => "overline"
+        .Underline => "underline", .Phantom => "phantom", .Vphantom => "vphantom", .Hbox => "hbox"
+        .Htmlmathml => "htmlmathml", .Href => "href", .Html => "html", .Includegraphics => "includegraphics"
+        .Raisebox => "raisebox", .Reflectbox => "reflectbox", .Rule => "rule", .Smash => "smash", .Vcenter => "vcenter"
+        .Verb => "verb", .Pmb => "pmb", .Cdlabel => "cdlabel", .Cdlabelparent => "cdlabelparent", .Tag => "tag"
+        .Enclose => "enclose"
+    }
+}
+
+pub fn Kind.is_symbol(k: Kind) -> bool {
+    k is .Atom | .Textord | .Mathord | .Spacing | .AccentToken | .OpToken
+}
+
+/// Where a group stands, for messages such as "Expected group as ...".
+@derive(Copy, Eq)
+pub enum Role { Unnamed, Atom, Superscript, Subscript, ArgumentOf { name: u32 }, ArgumentOfBegin { name: u32 } }
+
+priv fn Ctx.role(c: Ctx, r: Role) -> str {
+    match r {
+        .Unnamed => ""
+        .Atom => "atom"
+        .Superscript => "superscript"
+        .Subscript => "subscript"
+        .ArgumentOf(name) => "argument to '${c.s(name)}'"
+        .ArgumentOfBegin(name) => "argument to '\\begin{${c.s(name)}}'"
+    }
+}
+
+// ---- Looking ahead ----
+
+@inline
+pub fn Ctx.fetch(mut c: Ctx) -> Token fails { ParseError } {
+    if !c.has_next {
+        c.next = c.expand_next()?
+        c.has_next = true
+    }
+    c.next
+}
+
+@inline
+pub fn Ctx.consume(mut c: Ctx) { c.has_next = false }
+
+pub fn Ctx.expect(mut c: Ctx, name: u32, consume: bool) fails { ParseError } {
+    let t = c.fetch()?
+    if t.name != name { fail c.error("Expected '${c.s(name)}', got '${c.s(t.name)}'", t.loc) }
+    if consume { c.consume() }
+}
+
+pub fn Ctx.consume_spaces(mut c: Ctx) fails { ParseError } {
+    while c.fetch()?.name == ' ' { c.consume() }
+}
+
+// ---- Expressions ----
+
+/// The whole input, with its \tag if it has one.
+pub fn Ctx.parse(mut c: Ctx) -> List fails { ParseError } {
+    c.begin_group()
+    if c.set.color_is_text_color { c.set_macro(C_color, B_textcolor, false) }
+    let tree = c.parse_expression(false, 0)?
+    c.expect(S_EOF, true)?
+    while c.groups.len() > 0 { c.end_group() }
+    if c.macro_of(C_df_tag) != 0 {
+        if !c.set.display { fail c.plain_error("\\tag works only in display equations") }
+        let tag = c.subparse([C_df_tag])?
+        let holder = c.node(Node { kind: .Ordgroup, body: tag })
+        let id = c.node(Node { kind: .Tag, mode: .Text, body: tree, a: holder })
+        tree = c.list([id])
+    }
+    tree
+}
+
+/// Parses tokens (last first) as an expression of their own.
+pub fn Ctx.subparse(mut c: Ctx, names: [u32]) -> List fails { ParseError } {
+    let next = c.next
+    let had = c.has_next
+    c.consume()
+    c.stack.push(Token { name: '}' })
+    for n in names { c.stack.push(Token { name: n }) }
+    let body = c.parse_expression(false, 0)?
+    c.expect('}', true)?
+    c.next = next
+    c.has_next = had
+    body
+}
+
+/// Atoms up to the end of the group, `stop`, or (if `break_on_infix`) something like \over.
+pub fn Ctx.parse_expression(mut c: Ctx, break_on_infix: bool, stop: u32) -> List fails { ParseError } {
+    let body = List {}
+    let infix: u32 = 0
+    loop {
+        if c.mode == .Math { c.consume_spaces()? }
+        let t = c.fetch()?.name
+        if t == '}' || t == '&' || t == C_endgroup || t == C_end || t == C_right { break }
+        if stop != 0 && t == stop { break }
+        if break_on_infix && FN_FLAGS[function_of(t)] & 8 != 0 { break }
+        let atom = c.parse_atom(stop)?
+        if atom == 0 { break }
+        if c.nodes[atom].kind == .Internal { continue }
+        c.push(mut body, atom)
+        if c.nodes[atom].kind == .Infix {
+            infix += 1
+        }
+    }
+    if c.mode == .Text { c.form_ligatures(mut body) }
+    if infix > 0 { c.resolve_infix(body)? } else { body }
+}
+
+/// Rewrites `a \over b` as \frac{a}{b}.
+priv fn Ctx.resolve_infix(mut c: Ctx, body: List) -> List fails { ParseError } {
+    let over: u32 = 0
+    let found = false
+    for i in 0..body.len {
+        let n = c.nodes[c.at(body, i)]
+        if n.kind == .Infix {
+            if found { fail c.error("only one infix operator per group", n.loc) }
+            found = true
+            over = i
+        }
+    }
+    let infix = c.at(body, over)
+    let numer = c.group_of(body.part(0, over))
+    let denom = c.group_of(body.part(over + 1, body.len))
+    let name = c.nodes[infix].name
+    let args = if name == C__abovefrac {
+        Args { v: [numer, infix, denom, 0, 0, 0] }
+    } else {
+        Args { v: [numer, denom, 0, 0, 0, 0] }
+    }
+    let node = c.call(name, args, Loc {}, 0)?
+    c.list([node])
+}
+
+priv fn Ctx.group_of(mut c: Ctx, l: List) -> u32 {
+    if l.len == 1 && c.nodes[c.at(l, 0)].kind == .Ordgroup { return c.at(l, 0) }
+    c.node(Node { kind: .Ordgroup, mode: c.mode, body: l })
+}
+
+priv fn Ctx.form_ligatures(mut c: Ctx, mut l: List) {
+    let i: u32 = 0
+    while i + 1 < l.len {
+        let a = c.nodes[c.at(l, i)]
+        let b = c.nodes[c.at(l, i + 1)]
+        if a.kind == .Textord && b.kind == .Textord && a.name == b.name {
+            if a.name == '-' {
+                let three = i + 2 < l.len && c.nodes[c.at(l, i + 2)].kind == .Textord && c.nodes[c.at(l, i + 2)].name == '-'
+                let last = if three { c.nodes[c.at(l, i + 2)] } else { b }
+                let name = if three { S_dash3 } else { S_dash2 }
+                c.pool[l.start + i] = c.node(Node { kind: .Textord, mode: .Text, name, loc: Loc.join(a.loc, last.loc) })
+                c.remove(mut l, i + 1, if three { 2 } else { 1 })
+            } else if a.name == '\'' || a.name == '`' {
+                let name = if a.name == '`' { S_tick2 } else { S_quote2 }
+                c.pool[l.start + i] = c.node(Node { kind: .Textord, mode: .Text, name, loc: Loc.join(a.loc, b.loc) })
+                c.remove(mut l, i + 1, 1)
+            }
+        }
+        i += 1
+    }
+}
+
+// ---- Atoms ----
+
+priv fn Ctx.parse_script(mut c: Ctx, role: Role) -> u32 fails { ParseError } {
+    let t = c.fetch()?
+    c.consume()
+    c.consume_spaces()?
+    loop {
+        let g = c.parse_group(role, 0)?
+        if g == 0 { fail c.error("Expected group after '${c.s(t.name)}'", t.loc) }
+        if c.nodes[g].kind != .Internal { break g }
+    }
+}
+
+/// The plain character of a Unicode sub- or superscript, 0 if it is none.
+priv fn Ctx.script_char(c: Ctx, name: u32) -> u32 {
+    if name < 128 { return 0 }
+    let t = c.names.text(name)
+    let ch = char_at(t, 0)
+    if ch.len != t.len() { return 0 }
+    let i = find(SUBSUP_CP, ch.cp)
+    if i == SUBSUP_CP.len() { 0 } else { SUBSUP_NAME[i].to_u32() }
+}
+
+priv fn is_subscript_char(cp: u32) -> bool {
+    (cp >= 0x2080 && cp <= 0x208e) || (cp >= 0x2090 && cp <= 0x209c) || (cp >= 0x1d62 && cp <= 0x1d6a) || cp == 0x2c7c
+}
+
+/// A group with its superscript and subscript.
+priv fn Ctx.parse_atom(mut c: Ctx, stop: u32) -> u32 fails { ParseError } {
+    let base = c.parse_group(.Atom, stop)?
+    if c.mode == .Text || (base != 0 && c.nodes[base].kind == .Internal) { return base }
+    let sup: u32 = 0
+    let sub: u32 = 0
+    loop {
+        c.consume_spaces()?
+        let t = c.fetch()?
+        if t.name == C_limits || t.name == C_nolimits {
+            let kind = c.nodes[base].kind
+            if base != 0 && kind == .Op {
+                c.nodes[base].x = t.name == C_limits
+                c.nodes[base].y = true
+            } else if base != 0 && kind == .Operatorname {
+                if c.nodes[base].y { c.nodes[base].x = t.name == C_limits }
+            } else {
+                fail c.error("Limit controls must follow a math operator", t.loc)
+            }
+            c.consume()
+        } else if t.name == '^' {
+            if sup != 0 { fail c.error("Double superscript", t.loc) }
+            sup = c.parse_script(.Superscript)?
+        } else if t.name == '_' {
+            if sub != 0 { fail c.error("Double subscript", t.loc) }
+            sub = c.parse_script(.Subscript)?
+        } else if t.name == '\'' {
+            if sup != 0 { fail c.error("Double superscript", t.loc) }
+            let prime = c.node(Node { kind: .Textord, mode: c.mode, name: C_prime })
+            let primes = c.list([prime])
+            c.consume()
+            while c.fetch()?.name == '\'' {
+                c.push(mut primes, prime)
+                c.consume()
+            }
+            if c.fetch()?.name == '^' {
+                let more = c.parse_script(.Superscript)?
+                c.push(mut primes, more)
+            }
+            sup = c.node(Node { kind: .Ordgroup, mode: c.mode, body: primes })
+        } else {
+            let plain = c.script_char(t.name)
+            if plain == 0 { break }
+            let is_sub = is_subscript_char(c.names.unit(t.name))
+            let names: Vec<u32> = [plain]
+            c.consume()
+            loop {
+                let next = c.fetch()?.name
+                let p = c.script_char(next)
+                if p == 0 || is_subscript_char(c.names.unit(next)) != is_sub { break }
+                names.push(p)
+                c.consume()
+            }
+            names.reverse()
+            let body = c.subparse(names)?
+            let g = c.node(Node { kind: .Ordgroup, body })
+            if is_sub { sub = g } else { sup = g }
+        }
+    }
+    if sup == 0 && sub == 0 { return base }
+    c.node(Node { kind: .Supsub, mode: c.mode, a: base, b: sup, c: sub })
+}
+
+/// A command and its arguments, 0 if the next token is no command.
+pub fn Ctx.parse_function(mut c: Ctx, stop: u32, role: Role) -> u32 fails { ParseError } {
+    let t = c.fetch()?
+    let f = function_of(t.name)
+    if f == F_none { return 0 }
+    c.consume()
+    let flags = FN_FLAGS[f]
+    if role != .Unnamed && role != .Atom && flags & 1 == 0 {
+        fail c.error("Got function '${c.s(t.name)}' with no arguments as ${c.role(role)}", t.loc)
+    }
+    if c.mode == .Text && flags & 2 == 0 { fail c.error("Can't use function '${c.s(t.name)}' in text mode", t.loc) }
+    if c.mode == .Math && flags & 4 != 0 { fail c.error("Can't use function '${c.s(t.name)}' in math mode", t.loc) }
+    let args = Args {}
+    let place = Role.ArgumentOf(t.name)
+    for i in 0..FN_OPT[f].to_u64() { args.opt = c.parse_argument(place, FN_ARG_TYPES[f.to_u64() * 6 + i], true)? }
+    for i in 0..FN_ARGS[f].to_u64() {
+        let kind = FN_ARG_TYPES[f.to_u64() * 6 + FN_OPT[f].to_u64() + i]
+        if (flags & 16 != 0 && kind == 0) || (f == F_sqrt && args.opt == 0) { kind = ARG_PRIMITIVE }
+        args.v[i] = c.parse_argument(place, kind, false)?
+    }
+    c.call(t.name, args, t.loc, stop)?
+}
+
+pub const ARG_COLOR: u8 = 2
+pub const ARG_SIZE: u8 = 3
+pub const ARG_URL: u8 = 4
+pub const ARG_MATH: u8 = 5
+pub const ARG_TEXT: u8 = 6
+pub const ARG_HBOX: u8 = 7
+pub const ARG_RAW: u8 = 8
+pub const ARG_PRIMITIVE: u8 = 9
+
+/// One argument of the given type. 0 if it is optional and not there.
+pub fn Ctx.parse_argument(mut c: Ctx, role: Role, kind: u8, optional: bool) -> u32 fails { ParseError } {
+    match kind {
+        ARG_COLOR => c.parse_color(optional)?
+        ARG_SIZE => c.parse_size(optional)?
+        ARG_URL => c.parse_url(optional)?
+        ARG_MATH => c.parse_group_argument(optional, .Some(.Math))?
+        ARG_TEXT => c.parse_group_argument(optional, .Some(.Text))?
+        ARG_HBOX => {
+            let g = c.parse_group_argument(optional, .Some(.Text))?
+            if g == 0 { return 0 }
+            let body = c.list([g])
+            c.node(Node { kind: .Styling, mode: c.nodes[g].mode, body, level: STYLE_TEXT, x: true })
+        }
+        ARG_RAW => {
+            c.skip_space_tokens()?
+            let percent = c.percent
+            c.percent = 12
+            let t = c.parse_string(optional)?
+            c.percent = percent
+            let .Some(t) = t else { return 0 }
+            c.node(Node { kind: .Raw, mode: .Text, name: t.name })
+        }
+        ARG_PRIMITIVE => {
+            let g = c.parse_group(role, 0)?
+            if g == 0 {
+                let t = c.fetch()?
+                fail c.error("Expected group as ${c.role(role)}", t.loc)
+            }
+            g
+        }
+        _ => c.parse_group_argument(optional, .None)?
+    }
+}
+
+/// An argument as text: its tokens, expanded and joined.
+priv fn Ctx.parse_string(mut c: Ctx, optional: bool) -> Option<Token> fails { ParseError } {
+    let .Some(loc) = c.scan_argument(optional)? else { return .None }
+    let text = std.bytes.Bytes.new()
+    loop {
+        let t = c.fetch()?
+        if t.name == S_EOF { break }
+        text.push_bytes(c.names.text(t.name))
+        c.consume()
+    }
+    c.consume()
+    .Some(Token { name: c.names.intern(text.view_of()), loc })
+}
+
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+priv fn Ctx.parse_color(mut c: Ctx, optional: bool) -> u32 fails { ParseError } {
+    let .Some(t) = c.parse_string(optional)? else { return 0 }
+    let s: str = c.s(t.name)
+    let b: [u8] = s
+    let hash = b.len() > 0 && b[0] == '#'
+    let hex = true
+    let letters = b.len() > 0
+    for x in if hash { b[1..] } else { b } {
+        if !is_hex(x) { hex = false }
+        if !is_letter(x) { letters = false }
+    }
+    let n = b.len()
+    let ok = if hash { hex && (n == 4 || n == 5 || n == 7 || n == 9) } else { letters || (hex && n == 6) }
+    if !ok { fail c.error("Invalid color: '$s'", t.loc) }
+    let name = if !hash && hex && n == 6 { c.name("#$s") } else { t.name }
+    c.node(Node { kind: .ColorToken, mode: c.mode, name })
+}
+
+/// KaTeX's pattern for a size without braces: whether `s` can be the start of one.
+priv fn may_be_size(s: [u8]) -> bool {
+    let i: u64 = 0
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    if i == s.len() { return true }
+    let from = i
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+    }
+    if i == from { return false }
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    let n: u64 = 0
+    while i < s.len() && n < 2 && s[i] >= 'a' && s[i] <= 'z' {
+        i += 1
+        n += 1
+    }
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    i == s.len()
+}
+
+priv fn unit_of(a: u8, b: u8) -> Option<Unit> {
+    match (a.to_u32() << 8) | b.to_u32() {
+        0x7074 => .Some(.Pt)
+        0x6d6d => .Some(.Mm)
+        0x636d => .Some(.Cm)
+        0x696e => .Some(.In)
+        0x6270 => .Some(.Bp)
+        0x7063 => .Some(.Pc)
+        0x6464 => .Some(.Dd)
+        0x6363 => .Some(.Cc)
+        0x6e64 => .Some(.Nd)
+        0x6e63 => .Some(.Nc)
+        0x7370 => .Some(.Sp)
+        0x7078 => .Some(.Px)
+        0x6578 => .Some(.Ex)
+        0x656d => .Some(.Em)
+        0x6d75 => .Some(.Mu)
+        _ => .None
+    }
+}
+
+/// The first `[-+]? *number *unit` in a text; the unit is where its two letters stand.
+@derive(Copy)
+pub struct FoundSize { number: f64, unit_at: u64 }
+
+pub fn find_size(s: [u8]) -> Option<FoundSize> {
+    for at in 0..s.len() {
+        let i = at
+        let neg = s[i] == '-'
+        if neg || s[i] == '+' { i += 1 }
+        while i < s.len() && s[i] == ' ' { i += 1 }
+        let from = i
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+        let whole = i - from
+        if i < s.len() && s[i] == '.' && (whole > 0 || (i + 1 < s.len() && is_digit(s[i + 1]))) {
+            i += 1
+            while i < s.len() && is_digit(s[i]) { i += 1 }
+        }
+        if i == from { continue }
+        let to = i
+        while i < s.len() && s[i] == ' ' { i += 1 }
+        if i + 1 < s.len() && s[i] >= 'a' && s[i] <= 'z' && s[i + 1] >= 'a' && s[i + 1] <= 'z' {
+            let v = number_of(s[from..to])
+            return .Some(FoundSize { number: if neg { 0.0 - v } else { v }, unit_at: i })
+        }
+    }
+    .None
+}
+
+/// Digits with at most one point, also at either end.
+pub fn number_of(s: [u8]) -> f64 {
+    let t = std.bytes.Bytes.new()
+    t.push_byte('0')
+    t.push_bytes(s)
+    if s.len() > 0 && s[s.len() - 1] == '.' { t.push_byte('0') }
+    let digits: str = std.text.from_utf8_lossy(t.view_of())
+    // Leading zeros are not everybody's number.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' && is_digit(digits.byte(from + 1)) { from += 1 }
+    std.num.parse_f64(digits[from..]) ?? 0.0
+}
+
+pub fn Ctx.parse_size(mut c: Ctx, optional: bool) -> u32 fails { ParseError } {
+    c.skip_space_tokens()?
+    let t: Token = if !optional && c.future()?.name != '{' {
+        c.parse_bare_size()?
+    } else {
+        let .Some(t) = c.parse_string(optional)? else { return 0 }
+        t
+    }
+    let blank = !optional && t.name == 0
+    if blank {
+        let size = c.size(Size { number: 0.0, unit: .Pt })
+        return c.node(Node { kind: .SizeArg, mode: c.mode, a: size, x: true })
+    }
+    let s: str = c.s(t.name)
+    let .Some(found) = find_size(s) else { fail c.error("Invalid size: '$s'", t.loc) }
+    let .Some(unit) = unit_of(s.byte(found.unit_at), s.byte(found.unit_at + 1)) else {
+        fail c.error("Invalid unit: '${s[found.unit_at..found.unit_at + 2]}'", t.loc)
+    }
+    let size = c.size(Size { number: found.number, unit })
+    c.node(Node { kind: .SizeArg, mode: c.mode, a: size })
+}
+
+pub fn Ctx.size(mut c: Ctx, s: Size) -> u32 {
+    c.sizes.push(s)
+    (c.sizes.len() - 1).to_u32()
+}
+
+priv fn Ctx.parse_bare_size(mut c: Ctx) -> Token fails { ParseError } {
+    let first = c.fetch()?
+    let last = first
+    let text = std.bytes.Bytes.new()
+    loop {
+        let t = c.fetch()?
+        if t.name == S_EOF { break }
+        let n = text.len()
+        text.push_bytes(c.names.text(t.name))
+        if !may_be_size(text.view_of()) {
+            text.truncate(n)
+            break
+        }
+        last = t
+        c.consume()
+    }
+    if text.len() == 0 { fail c.error("Invalid size: '${c.s(first.name)}'", first.loc) }
+    Token { name: c.names.intern(text.view_of()), loc: Loc.join(first.loc, last.loc) }
+}
+
+priv fn Ctx.parse_url(mut c: Ctx, optional: bool) -> u32 fails { ParseError } {
+    let percent = c.percent
+    let tilde = c.tilde
+    c.percent = 13
+    c.tilde = 12
+    let t = c.parse_string(optional)?
+    c.percent = percent
+    c.tilde = tilde
+    let .Some(t) = t else { return 0 }
+    let s: str = c.s(t.name)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() && (s.byte(i + 1) is '#' | '$' | '%' | '&' | '~' | '_' | '^' | '{' | '}') { i += 1 }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    c.node(Node { kind: .Url, mode: c.mode, name: c.names.intern(out.view_of()) })
+}
+
+pub fn Ctx.parse_group_argument(mut c: Ctx, optional: bool, mode: Option<Mode>) -> u32 fails { ParseError } {
+    let .Some(loc) = c.scan_argument(optional)? else { return 0 }
+    let outer = c.mode
+    if mode is .Some(m) { c.mode = m }
+    c.begin_group()
+    let body = c.parse_expression(false, S_EOF)?
+    c.expect(S_EOF, true)?
+    c.end_group()
+    let id = c.node(Node { kind: .Ordgroup, mode: c.mode, loc, body })
+    c.mode = outer
+    id
+}
+
+/// A symbol, a command or a group in braces. 0 if there is none.
+pub fn Ctx.parse_group(mut c: Ctx, role: Role, stop: u32) -> u32 fails { ParseError } {
+    c.enter()?
+    let first = c.fetch()?
+    let id: u32 = 0
+    if first.name == '{' || first.name == C_begingroup {
+        c.consume()
+        let end: u32 = if first.name == '{' { '}' } else { C_endgroup }
+        c.begin_group()
+        let body = c.parse_expression(false, end)?
+        let last = c.fetch()?
+        c.expect(end, true)?
+        c.end_group()
+        id = c.node(Node { kind: .Ordgroup, mode: c.mode, loc: Loc.join(first.loc, last.loc), body, x: end == C_endgroup })
+    } else {
+        id = c.parse_function(stop, role)?
+        if id == 0 { id = c.parse_symbol()? }
+        if id == 0 && c.names.text(first.name).starts_with(b"\\") && !is_implicit(first.name) {
+            if c.set.throw_on_error { fail c.error("Undefined control sequence: ${c.s(first.name)}", first.loc) }
+            id = c.unsupported(first.name)
+            c.consume()
+        }
+    }
+    c.depth -= 1
+    id
+}
+
+/// The source of a command, in the error colour.
+pub fn Ctx.unsupported(mut c: Ctx, name: u32) -> u32 {
+    let text: str = c.s(name)
+    let chars = List {}
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = char_at(text, i)
+        let one = c.names.intern(text[i..i + ch.len])
+        let id = c.node(Node { kind: .Textord, mode: .Text, name: one })
+        c.push(mut chars, id)
+        i += ch.len
+    }
+    let inner = c.node(Node { kind: .Text, mode: c.mode, body: chars })
+    let color = c.names.intern(c.set.error_color)
+    let body = c.list([inner])
+    c.node(Node { kind: .Color, mode: c.mode, name: color, body })
+}
+
+// ---- Symbols ----
+
+priv fn kind_of_group(g: u32) -> Kind {
+    match g {
+        6 => .AccentToken
+        7 => .Mathord
+        8 => .OpToken
+        9 => .Spacing
+        10 => .Textord
+        _ => .Atom
+    }
+}
+
+@inline
+priv fn Ctx.parse_symbol(mut c: Ctx) -> u32 fails { ParseError } {
+    let t = c.fetch()?
+    if t.name < 128 {
+        // Plain ASCII, by far the most common.
+        let info = symbol(c.mode, t.name)
+        if info == 0 { return 0 }
+        c.consume()
+        let g = symbol_group(info)
+        return c.node(Node { kind: kind_of_group(g), mode: c.mode, name: t.name, level: g.to_u8(), loc: t.loc })
+    }
+    c.parse_other_symbol(t)?
+}
+
+priv fn Ctx.parse_other_symbol(mut c: Ctx, t: Token) -> u32 fails { ParseError } {
+    let name = t.name
+    let text = c.names.text(name)
+    if text.starts_with(b"\\verb") && text.len() > 5 && !is_letter(text[5]) && text[5] != '@' {
+        return c.parse_verb(t)
+    }
+    if text.starts_with(b"\\verb@") && text.len() > 6 && text[text.len() - 1] == '@' { return c.parse_verb(t) }
+    let marks: str = ""
+    if text[0] >= 0x80 || (text.len() > 1 && text[1] >= 0x80) {
+        // An accented letter becomes the letter and its combining accents.
+        let whole: str = std.text.from_utf8_lossy(text)
+        let ch = char_at(whole, 0)
+        let i = find(ACCENTED_CP, ch.cp)
+        let first = c.names.intern(whole[0..ch.len])
+        if i < ACCENTED_CP.len() && symbol(c.mode, first) == 0 {
+            if c.mode == .Math {
+                c.strict("Accented Unicode text character \"${whole[0..ch.len]}\" used in math mode", "unicodeTextInMathMode", t.loc)?
+            }
+            whole = "${c.s(ACCENTED_NAME[i].to_u32())}${whole[ch.len..]}"
+        }
+        let end = whole.len()
+        while end > 1 && whole.byte(end - 1) & 0xc0 == 0x80 && whole.byte(end - 2) >= 0xcc && whole.byte(end - 2) <= 0xcd
+            && is_combining(char_at(whole, end - 2).cp) { end -= 2 }
+        marks = whole[end..].clone()
+        name = c.names.intern(whole[0..end])
+        if marks.len() > 0 && name == 'i' { name = S_dotless_i }
+        if marks.len() > 0 && name == 'j' { name = S_dotless_j }
+    }
+    if name == 0 { return 0 }
+    let info = symbol(c.mode, name)
+    let id: u32 = 0
+    if info != 0 {
+        if c.mode == .Math && (c.names.unit(name) is 0xd0 | 0xde | 0xfe) {
+            c.strict("Latin-1/Unicode text character \"${c.s(name)}\" used in math mode", "unicodeTextInMathMode", t.loc)?
+        }
+        let g = symbol_group(info)
+        id = c.node(Node { kind: kind_of_group(g), mode: c.mode, name, level: g.to_u8(), loc: t.loc })
+    } else {
+        let unit = c.names.unit(name)
+        if unit < 0x80 { return 0 }
+        let first = char_at(c.names.text(name), 0)
+        let shown: str = std.text.from_utf8_lossy(c.names.text(name)[0..first.len])
+        if !supported(unit) {
+            c.strict("Unrecognized Unicode character \"$shown\" ($unit)", "unknownSymbol", t.loc)?
+        } else if c.mode == .Math {
+            c.strict("Unicode text character \"$shown\" used in math mode", "unicodeTextInMathMode", t.loc)?
+        }
+        id = c.node(Node { kind: .Textord, mode: .Text, name, loc: t.loc })
+    }
+    c.consume()
+    let i: u64 = 0
+    while i < marks.len() {
+        let accent = char_at(marks, i)
+        let label = accent_command(accent.cp, c.mode)
+        if label == 0 { fail c.error("Unknown accent ' ${marks[i..i + accent.len]}'", t.loc) }
+        id = c.node(Node { kind: .Accent, mode: c.mode, loc: t.loc, name: label, y: true, a: id })
+        i += accent.len
+    }
+    id
+}
+
+priv fn accent_command(cp: u32, mode: Mode) -> u32 {
+    let math = mode == .Math
+    match cp {
+        0x301 => if math { C_acute } else { C_acute_text }
+        0x300 => if math { C_grave } else { C_grave_text }
+        0x308 => if math { C_ddot } else { C_ddot_text }
+        0x303 => if math { C_tilde } else { C_tilde_text }
+        0x304 => if math { C_bar } else { C_bar_text }
+        0x306 => if math { C_breve } else { C_u }
+        0x30c => if math { C_check } else { C_v }
+        0x302 => if math { C_hat } else { C_hat_text }
+        0x307 => if math { C_dot } else { C_dot_text }
+        0x30a => if math { C_mathring } else { C_r }
+        0x30b => C_H
+        0x327 => C_c
+        _ => 0
+    }
+}
+
+priv fn Ctx.parse_verb(mut c: Ctx, t: Token) -> u32 {
+    c.consume()
+    let s: str = c.s(t.name)
+    let star = s.byte(5) == '*'
+    let from: u64 = if star { 6 } else { 5 }
+    let d = char_at(s, from).len
+    let body = c.names.intern(s[from + d..s.len() - d])
+    c.node(Node { kind: .Verb, mode: .Text, name: body, x: star })
+}
+
+/// Scripts KaTeX has no metrics for but lets through in text.
+pub fn script_class(unit: u32) -> u32 {
+    if unit < 0x100 { return 0 }
+    if unit <= 0x24f || (unit >= 0x300 && unit <= 0x36f) { return S_latin_fallback }
+    if unit >= 0x400 && unit <= 0x4ff { return S_cyrillic_fallback }
+    if unit >= 0x530 && unit <= 0x58f { return S_armenian_fallback }
+    if unit >= 0x900 && unit <= 0x109f { return S_brahmic_fallback }
+    if unit >= 0x10a0 && unit <= 0x10ff { return S_georgian_fallback }
+    if (unit >= 0x3000 && unit <= 0x30ff) || (unit >= 0x4e00 && unit <= 0x9faf) || (unit >= 0xff00 && unit <= 0xff60) { return S_cjk_fallback }
+    if unit >= 0xac00 && unit <= 0xd7af { return S_hangul_fallback }
+    0
+}
+
+pub fn supported(unit: u32) -> bool { script_class(unit) != 0 }

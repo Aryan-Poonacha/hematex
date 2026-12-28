@@ -1,0 +1,106 @@
+/// KaTeX's token pattern, written out by hand.
+namespace hematex
+
+/// A place in a source: `src` 1 is the input, any other number the name that holds the text, 0 is nowhere.
+@derive(Copy)
+pub struct Loc { from: u32 = 0, to: u32 = 0, src: u32 = 0 }
+
+pub const SRC_INPUT: u32 = 1
+
+@derive(Copy)
+pub struct Token {
+    name: u32
+    loc: Loc = Loc {}
+    noexpand: bool = false
+    /// Set by \noexpand: acts as \relax once it reaches the parser.
+    relax: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum LexKind { Space, ControlSpace, Text, Bad, End }
+
+/// The text is `s[at..to]`; the next token starts at `next`.
+@derive(Copy)
+pub struct Lexeme { kind: LexKind, to: u64, next: u64 }
+
+priv fn skip(s: [u8], from: u64, newline: bool) -> u64 {
+    let i = from
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || (newline && s[i] == '\n')) { i += 1 }
+    i
+}
+
+pub fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_combining(cp: u32) -> bool { cp >= 0x300 && cp <= 0x36f }
+
+/// The end of `\verb|...|` whose delimiter is at `at`, or 0.
+priv fn verb_end(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let d = char_at(s, at)
+    let i = at + d.len
+    while i < s.len() {
+        let c = char_at(s, i)
+        if c.cp == d.cp { return i + c.len }
+        if c.cp == '\n' || c.cp == '\r' || c.cp == 0x2028 || c.cp == 0x2029 { return 0 }
+        i += c.len
+    }
+    0
+}
+
+pub fn scan(s: [u8], at: u64) -> Lexeme {
+    if at >= s.len() { return Lexeme { kind: .End, to: at, next: at } }
+    let b = s[at]
+    if b == '\\' {
+        if at + 1 == s.len() { return Lexeme { kind: .Bad, to: at, next: at } }
+        let c = s[at + 1]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            let i = at + 2
+            if c != '\n' {
+                i = skip(s, i, false)
+                if i < s.len() && s[i] == '\n' { i += 1 }
+            }
+            i = skip(s, i, false)
+            return Lexeme { kind: .ControlSpace, to: i, next: i }
+        }
+        if is_letter(c) || c == '@' {
+            if s[at..].starts_with(b"\\verb") && at + 5 < s.len() {
+                let e = if s[at + 5] == '*' { verb_end(s, at + 6) } else if is_letter(s[at + 5]) { 0 } else { verb_end(s, at + 5) }
+                if e > 0 { return Lexeme { kind: .Text, to: e, next: e } }
+            }
+            let i = at + 2
+            while i < s.len() && (is_letter(s[i]) || s[i] == '@') { i += 1 }
+            return Lexeme { kind: .Text, to: i, next: skip(s, i, true) }
+        }
+        let n = char_at(s, at + 1)
+        if n.cp > 0xffff { return Lexeme { kind: .Bad, to: at, next: at } }
+        return Lexeme { kind: .Text, to: at + 1 + n.len, next: at + 1 + n.len }
+    }
+    if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+        let i = skip(s, at + 1, true)
+        return Lexeme { kind: .Space, to: i, next: i }
+    }
+    let c = char_at(s, at)
+    if c.cp <= 0x20 || c.cp == 0x2028 || c.cp == 0x2029 || (c.cp >= 0xe000 && c.cp < 0xf900) {
+        return Lexeme { kind: .Bad, to: at, next: at }
+    }
+    let i = at + c.len
+    while i < s.len() && s[i] >= 0xcc {
+        let m = char_at(s, i)
+        if !is_combining(m.cp) { break }
+        i += m.len
+    }
+    Lexeme { kind: .Text, to: i, next: i }
+}
+
+test "tokens" {
+    let s: [u8] = b"\\frac  x\\ \n y% \\verb|a b|\\,e\xcc\x81z"
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let x = scan(s, at)
+        if x.kind is .End | .Bad { break }
+        out.push(std.text.from_utf8_lossy(s[at..x.to]))
+        at = x.next
+    }
+    assert std.text.join(out, "|") == "\\frac|x|\\ \n |y|%| |\\verb|a b||\\,|e\u{301}|z"
+}

@@ -1,0 +1,325 @@
+/// The state of one rendering. Trees are vectors, and nodes refer to each other by number, so a node
+/// can be shared and changed in place exactly where KaTeX does it. Between formulas everything is
+/// emptied and nothing is freed, so the trees of the next one need no new memory.
+namespace hematex
+
+@derive(Copy, Eq)
+pub enum Mode { Math, Text }
+
+@derive(Copy, Eq)
+pub enum Output { Both, Html, Mathml }
+
+/// What to do with input that LaTeX itself would refuse.
+@derive(Copy, Eq)
+pub enum Strict { Warn, Ignore, Error }
+
+pub struct Macro { name: str, body: str }
+
+pub struct Settings {
+    display: bool = false
+    output: Output = .Both
+    leqno: bool = false
+    fleqn: bool = false
+    /// False draws the source in `error_color` instead of failing.
+    throw_on_error: bool = true
+    error_color: str = "#cc0000"
+    macros: Vec<Macro> = []
+    min_rule_thickness: f64 = 0.0
+    color_is_text_color: bool = false
+    strict: Strict = .Warn
+    trust: bool = false
+    /// In em.
+    max_size: f64 = 1.7976931348623157e308
+    max_expand: u64 = 1000
+}
+
+pub struct ParseError {
+    message: str
+    /// KaTeX throws these even when `throw_on_error` is false.
+    internal: bool = false
+}
+
+/// A run in `Ctx.pool`.
+@derive(Copy)
+pub struct List { start: u32 = 0, len: u32 = 0, cap: u32 = 0 }
+
+/// A run in `Ctx.toks` or `Ctx.def_toks`.
+@derive(Copy)
+pub struct Run { start: u32 = 0, len: u32 = 0 }
+
+/// A macro made by the input or the settings. `Middle` is what \Braket and \Set put on `|`.
+@derive(Copy)
+pub struct Definition {
+    toks: Run = Run {}
+    args: u32 = 0
+    /// For each gap around the arguments: a count, then that many names.
+    delims: List = List {}
+    has_delims: bool = false
+    unexpandable: bool = false
+    middle: bool = false
+    doubled: Run = Run {}
+    is_double: bool = false
+    /// The colour that \color stands for.
+    text: u32 = 0
+    once: bool = false
+    old_bar: u32 = 0
+    old_double: u32 = 0
+}
+
+@derive(Copy)
+pub struct Undo { name: u32, old: u32 }
+
+@derive(Copy, Eq)
+pub enum Unit { Pt, Mm, Cm, In, Bp, Pc, Dd, Cc, Nd, Nc, Sp, Px, Ex, Em, Mu }
+
+@derive(Copy)
+pub struct Size { number: f64, unit: Unit }
+
+/// How deep formulas may nest, counted in calls of `enter`. Far more than any real formula needs, and
+/// little enough for the 4 MB stack of the WebAssembly module. (KaTeX runs out of stack somewhere
+/// between 374 and 1780 levels.)
+pub const MAX_DEPTH: u32 = 250
+
+pub struct Ctx {
+    names: Names
+    set: Settings
+    // Reading
+    src: str = ""
+    pos: u64 = 0
+    percent: u8 = 14
+    tilde: u8 = 13
+    stack: Vec<Token> = []
+    toks: Vec<Token> = []
+    // Macros. `over` holds, by name, the definition that hides the built-in one:
+    // 0 none, up to N_MACROS a built-in body, above that `defs`.
+    defs: Vec<Definition> = []
+    def_toks: Vec<Token> = []
+    over: Vec<u32> = []
+    undo: Vec<Undo> = []
+    touched: Vec<u32> = []
+    groups: Vec<u32> = []
+    expansions: u64 = 0
+    // Parsing
+    mode: Mode = .Math
+    has_next: bool = false
+    next: Token = Token { name: 0 }
+    left_depth: u32 = 0
+    depth: u32 = 0
+    nodes: Vec<Node> = []
+    sizes: Vec<Size> = []
+    arrays: Vec<ArrayData> = []
+    pool: Vec<u32> = []
+    // Building
+    boxes: Vec<HBox> = []
+    props: Vec<Prop> = []
+    styles: Vec<Options> = []
+    math: Vec<MathNode> = []
+    /// What KaTeX writes to the console.
+    warnings: Vec<str> = []
+}
+
+pub fn Ctx.new(move set: Settings) -> Ctx {
+    let c = Ctx { names: Names.new(), set: set }
+    c.over = Vec.filled(N_NAMES.to_u64(), 0)
+    c.reset()
+    c
+}
+
+pub fn Ctx.reset(mut c: Ctx) {
+    c.names.reset()
+    c.pos = 0
+    c.percent = 14
+    c.tilde = 13
+    c.stack.clear()
+    c.toks.clear()
+    c.defs.clear()
+    c.def_toks.clear()
+    for name in c.touched { c.over[name] = 0 }
+    c.touched.clear()
+    c.undo.clear()
+    c.over.truncate(N_NAMES.to_u64())
+    c.groups.clear()
+    c.expansions = 0
+    c.mode = .Math
+    c.has_next = false
+    c.left_depth = 0
+    c.depth = 0
+    c.nodes.clear()
+    c.sizes.clear()
+    c.arrays.clear()
+    c.pool.clear()
+    c.boxes.clear()
+    c.props.clear()
+    c.styles.clear()
+    c.math.clear()
+    c.warnings.clear()
+    // Number 0 means "none" everywhere.
+    c.nodes.push(Node { kind: .Internal })
+    c.sizes.push(Size { number: 0.0, unit: .Em })
+    c.boxes.push(HBox { kind: .Span })
+    c.props.push(Prop { key: 0, value: .Name(0) })
+    c.math.push(MathNode { kind: .Element })
+}
+
+// ---- Lists ----
+
+pub fn Ctx.push(mut c: Ctx, mut l: List, v: u32) {
+    if l.len == l.cap { c.widen(mut l) }
+    c.pool[l.start + l.len] = v
+    l.len += 1
+}
+
+priv fn Ctx.widen(mut c: Ctx, mut l: List) {
+    let cap: u32 = if l.cap < 4 { 4 } else { l.cap * 2 }
+    let start = c.pool.len().to_u32()
+    for i in 0..l.len {
+        let v = c.pool[l.start + i]
+        c.pool.push(v)
+    }
+    for _ in l.len..cap { c.pool.push(0) }
+    l.start = start
+    l.cap = cap
+}
+
+pub fn Ctx.insert(mut c: Ctx, mut l: List, at: u32, v: u32) {
+    c.push(mut l, 0)
+    let i = l.start + l.len - 1
+    while i > l.start + at {
+        c.pool[i] = c.pool[i - 1]
+        i -= 1
+    }
+    c.pool[i] = v
+}
+
+pub fn Ctx.remove(mut c: Ctx, mut l: List, at: u32, n: u32) {
+    for i in at..l.len - n { c.pool[l.start + i] = c.pool[l.start + i + n] }
+    l.len -= n
+}
+
+@inline
+pub fn Ctx.at(c: Ctx, l: List, i: u32) -> u32 { c.pool[l.start + i] }
+
+pub fn Ctx.list(mut c: Ctx, xs: [u32]) -> List {
+    let start = c.pool.len().to_u32()
+    for x in xs { c.pool.push(x) }
+    let n = xs.len().to_u32()
+    List { start, len: n, cap: n }
+}
+
+pub fn List.part(l: List, from: u32, to: u32) -> List {
+    List { start: l.start + from, len: to - from, cap: to - from }
+}
+
+// ---- Names and errors ----
+
+pub fn Ctx.s(c: Ctx, name: u32) -> str { std.text.from_utf8_lossy(c.names.text(name)) }
+
+pub fn Ctx.name(mut c: Ctx, s: str) -> u32 { c.names.intern(s) }
+
+/// The length in UTF-16 units, which is how JavaScript counts.
+priv fn units(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { n += if b >= 0xf0 { 2 } else if b & 0xc0 == 0x80 { 0 } else { 1 } }
+    n
+}
+
+/// KaTeX's message: the text around the place, with the place itself underlined.
+pub fn Ctx.error(c: Ctx, message: str, loc: Loc) -> ParseError {
+    let out = std.bytes.Bytes.new()
+    out.push_str("KaTeX parse error: ")
+    out.push_str(message)
+    if loc.src != 0 && loc.from <= loc.to {
+        let text: [u8] = if loc.src == SRC_INPUT { c.src } else { c.names.text(loc.src) }
+        let from = loc.from.to_u64()
+        let to = loc.to.to_u64()
+        if from == text.len() {
+            out.push_str(" at end of input: ")
+        } else {
+            out.push_str(" at position ")
+            out.push_u64(units(text[0..from]) + 1)
+            out.push_str(": ")
+        }
+        let left = from
+        let n: u64 = 0
+        while left > 0 && n < 15 {
+            left -= 1
+            while text[left] & 0xc0 == 0x80 { left -= 1 }
+            n += if text[left] >= 0xf0 { 2 } else { 1 }
+        }
+        if left > 0 { out.push_str("…") }
+        out.push_bytes(text[left..from])
+        let i = from
+        while i < to {
+            let ch = char_at(text, i)
+            out.push_bytes(text[i..i + ch.len])
+            out.push_str("\u{332}")
+            i += ch.len
+        }
+        let right = to
+        n = 0
+        while right < text.len() && n < 15 {
+            let ch = char_at(text, right)
+            n += if ch.len == 4 { 2 } else { 1 }
+            right += ch.len
+        }
+        out.push_bytes(text[to..right])
+        if right < text.len() { out.push_str("…") }
+    }
+    ParseError { message: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+pub fn Ctx.plain_error(c: Ctx, message: str) -> ParseError { c.error(message, Loc {}) }
+
+/// KaTeX's `throw new Error`: a case it does not expect.
+pub fn internal(message: str) -> ParseError { ParseError { message: message.clone(), internal: true } }
+
+/// KaTeX's `handleStrict`: input that LaTeX would refuse is an error, a warning or nothing.
+pub fn Ctx.strict(mut c: Ctx, message: str, code: str, loc: Loc) fails { ParseError } {
+    match c.set.strict {
+        .Ignore => {}
+        .Warn => c.warnings.push("LaTeX-incompatible input and strict mode is set to 'warn': $message [$code]")
+        .Error => fail c.error("LaTeX-incompatible input and strict mode is set to 'error': $message [$code]", loc)
+    }
+}
+
+/// Every recursion passes here, so hostile nesting ends in an error and not in a stack overflow.
+pub fn Ctx.enter(mut c: Ctx) fails { ParseError } {
+    c.depth += 1
+    if c.depth > MAX_DEPTH { fail c.plain_error("Too deeply nested") }
+}
+
+// ---- KaTeX's tables ----
+
+const PRESENT: u32 = 0x800000
+
+/// The symbol a name stands for, 0 if none. See `symbol_group` and `symbol_text`.
+@inline
+pub fn symbol(mode: Mode, name: u32) -> u32 {
+    if name >= N_NAMES { 0 } else if mode == .Math { SYM_MATH[name] } else { SYM_TEXT[name] }
+}
+
+pub fn symbol_group(info: u32) -> u32 { (info >> 16) & 15 }
+/// The character that is drawn, 0 if it is the name itself.
+pub fn symbol_text(info: u32) -> u32 { info & 0xffff }
+pub fn symbol_is_ams(info: u32) -> bool { info & 0x400000 != 0 }
+
+pub const G_BIN: u32 = 0
+pub const G_CLOSE: u32 = 1
+pub const G_INNER: u32 = 2
+pub const G_OPEN: u32 = 3
+pub const G_PUNCT: u32 = 4
+pub const G_REL: u32 = 5
+
+@inline
+pub fn function_of(name: u32) -> u8 { if name < N_NAMES { SYM_FN[name] } else { 0 } }
+
+/// The index of a character in a sorted table, or the table's length.
+pub fn find(table: [u16], cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid].to_u32() < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < table.len() && table[lo].to_u32() == cp { lo } else { table.len() }
+}

@@ -1,0 +1,379 @@
+/// Delimiters and roots in every height, following rules 19 of TeX's Appendix G as KaTeX does.
+namespace hematex
+
+const DELIMITER_HEIGHT: [f64; 5] = [0.0, 1.2, 1.8, 2.4, 3.0]
+pub fn delimiter_height(size: u8) -> f64 { DELIMITER_HEIGHT[size] }
+
+@derive(Copy, Eq)
+priv enum Growth { Never, Large, Always }
+
+/// How a delimiter grows, and `\langle` for `<`.
+priv fn canonical(name: u32) -> u32 {
+    match name {
+        '<' | C_lt | S_langle_char => C_langle
+        '>' | C_gt | S_rangle_char => C_rangle
+        _ => name
+    }
+}
+
+priv fn growth(name: u32) -> Growth {
+    match name {
+        '(' | ')' | '[' | ']' => .Large
+        C_lparen | C_rparen | C_lbrack | C_rbrack | C_lbrace2 | C_rbrace2 | C_lbrace | C_rbrace => .Large
+        C_lfloor | C_rfloor | S_lfloor_char | S_rfloor_char | C_lceil | C_rceil | S_lceil_char | S_rceil_char | C_surd => .Large
+        C_langle | C_rangle | '/' | C_backslash => .Never
+        _ => .Always
+    }
+}
+
+priv fn Ctx.style_wrap(mut c: Ctx, delim: u32, style: u8, o: Options, classes: [u32]) -> u32 {
+    let new = o.base_style(style)
+    let id = c.bare(classes, [delim])
+    c.sizing_classes(id, o.size, new.size)
+    c.dress(id, o)
+    let k = new.factor() / o.factor()
+    c.boxes[id].height *= k
+    c.boxes[id].depth *= k
+    c.boxes[id].font_size = new.factor()
+    id
+}
+
+/// Moves a delimiter so that its middle lies on the axis of the surrounding formula.
+priv fn Ctx.center(mut c: Ctx, id: u32, o: Options, style: u8) {
+    let new = o.base_style(style)
+    let shift = (1.0 - o.factor() / new.factor()) * AXIS
+    c.class(id, S_delimcenter)
+    c.style_em(id, S_top, shift)
+    c.boxes[id].height -= shift
+    c.boxes[id].depth += shift
+}
+
+priv fn Ctx.small_delimiter(mut c: Ctx, name: u32, style: u8, center: bool, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let text = c.symbol(name, FONT_MAIN_REGULAR, mode, o, [])?
+    let id = c.style_wrap(text, style, o, classes)
+    if center { c.center(id, o, style) }
+    id
+}
+
+priv fn Ctx.large_delimiter(mut c: Ctx, name: u32, size: u8, center: bool, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let glyph = c.symbol(name, FONT_SIZE1_REGULAR + size - 1, mode, o, [])?
+    let inner = c.span([S_delimsizing, size_class(size)], [glyph], o)
+    let id = c.style_wrap(inner, STYLE_TEXT, o, classes)
+    if center { c.center(id, o, STYLE_TEXT) }
+    id
+}
+
+priv fn Ctx.glyph_part(mut c: Ctx, name: u32, large: bool, mode: Mode, o: Options) -> Part fails { ParseError } {
+    let glyph = c.symbol(name, if large { FONT_SIZE4_REGULAR } else { FONT_SIZE1_REGULAR }, mode, o, [])?
+    let inner = c.bare([], [glyph])
+    Part { id: c.bare([S_delimsizinginner, if large { S_delim_size4 } else { S_delim_size1 }], [inner]) }
+}
+
+/// The straight part of a stacked delimiter.
+priv fn Ctx.inner_part(mut c: Ctx, name: u32, height: f64, o: Options) -> Part {
+    let unit = c.names.unit(name)
+    let width = match metric(FONT_SIZE4_REGULAR, unit, .Math) {
+        .Some(m) => m.width
+        .None => match metric(FONT_SIZE1_REGULAR, unit, .Math) {
+            .Some(m) => m.width
+            .None => 0.0
+        }
+    }
+    let h = round(1000.0 * height)
+    let path = c.add(HBox { kind: .Inner, name, a: h })
+    let svg = c.svg([path])
+    c.attr(svg, S_width, .Em(width))
+    c.attr(svg, S_height, .Em(height))
+    c.attr(svg, S_style, .WidthEm(width))
+    c.attr(svg, S_viewBox, .ViewBox { w: 1000.0 * width, h })
+    c.attr(svg, S_preserveAspectRatio, .Name(S_xMinYMin))
+    let id = c.svg_span([], svg, o)
+    c.boxes[id].height = height
+    c.style_em(id, S_height, height)
+    c.style_em(id, S_width, width)
+    Part { id }
+}
+
+@derive(Copy)
+priv struct Pieces { top: u32, middle: u32 = 0, repeat: u32, bottom: u32, large: bool = true, label: u32 = 0, width: f64 = 0.0 }
+
+priv fn pieces(name: u32) -> Pieces {
+    match name {
+        C_uparrow => Pieces { top: name, repeat: S_pc_23d0, bottom: S_pc_23d0, large: false }
+        C_Uparrow => Pieces { top: name, repeat: S_pc_2016, bottom: S_pc_2016, large: false }
+        C_downarrow => Pieces { top: S_pc_23d0, repeat: S_pc_23d0, bottom: name, large: false }
+        C_Downarrow => Pieces { top: S_pc_2016, repeat: S_pc_2016, bottom: name, large: false }
+        C_updownarrow => Pieces { top: C_uparrow, repeat: S_pc_23d0, bottom: C_downarrow, large: false }
+        C_Updownarrow => Pieces { top: C_Uparrow, repeat: S_pc_2016, bottom: C_Downarrow, large: false }
+        '|' | C_lvert | C_rvert | C_vert => Pieces { top: name, repeat: S_pc_2223, bottom: name, large: false, label: S_vert, width: 333.0 }
+        C_bar2 | C_lVert | C_rVert | C_Vert => Pieces { top: name, repeat: S_pc_2225, bottom: name, large: false, label: S_doublevert, width: 556.0 }
+        '[' | C_lbrack => Pieces { top: S_pc_23a1, repeat: S_pc_23a2, bottom: S_pc_23a3, label: S_lbrack, width: 667.0 }
+        ']' | C_rbrack => Pieces { top: S_pc_23a4, repeat: S_pc_23a5, bottom: S_pc_23a6, label: S_rbrack, width: 667.0 }
+        C_lfloor | S_lfloor_char => Pieces { top: S_pc_23a2, repeat: S_pc_23a2, bottom: S_pc_23a3, label: S_lfloor, width: 667.0 }
+        C_lceil | S_lceil_char => Pieces { top: S_pc_23a1, repeat: S_pc_23a2, bottom: S_pc_23a2, label: S_lceil, width: 667.0 }
+        C_rfloor | S_rfloor_char => Pieces { top: S_pc_23a5, repeat: S_pc_23a5, bottom: S_pc_23a6, label: S_rfloor, width: 667.0 }
+        C_rceil | S_rceil_char => Pieces { top: S_pc_23a4, repeat: S_pc_23a5, bottom: S_pc_23a5, label: S_rceil, width: 667.0 }
+        '(' | C_lparen => Pieces { top: S_pc_239b, repeat: S_pc_239c, bottom: S_pc_239d, label: S_lparen, width: 875.0 }
+        ')' | C_rparen => Pieces { top: S_pc_239e, repeat: S_pc_239f, bottom: S_pc_23a0, label: S_rparen, width: 875.0 }
+        C_lbrace2 | C_lbrace => Pieces { top: S_pc_23a7, middle: S_pc_23a8, repeat: S_pc_23aa, bottom: S_pc_23a9 }
+        C_rbrace2 | C_rbrace => Pieces { top: S_pc_23ab, middle: S_pc_23ac, repeat: S_pc_23aa, bottom: S_pc_23ad }
+        C_lgroup | S_lgroup_char => Pieces { top: S_pc_23a7, repeat: S_pc_23aa, bottom: S_pc_23a9 }
+        C_rgroup | S_rgroup_char => Pieces { top: S_pc_23ab, repeat: S_pc_23aa, bottom: S_pc_23ad }
+        C_lmoustache | S_lmoustache_char => Pieces { top: S_pc_23a7, repeat: S_pc_23aa, bottom: S_pc_23ad }
+        C_rmoustache | S_rmoustache_char => Pieces { top: S_pc_23ab, repeat: S_pc_23aa, bottom: S_pc_23a9 }
+        _ => Pieces { top: name, repeat: name, bottom: name, large: false }
+    }
+}
+
+priv fn Ctx.piece_height(c: Ctx, name: u32, large: bool, mode: Mode) -> f64 fails { ParseError } {
+    let font = if large { FONT_SIZE4_REGULAR } else { FONT_SIZE1_REGULAR }
+    let .Some(m) = metric(font, c.names.unit(drawn(name, .Math)), mode) else {
+        fail internal("Unsupported symbol ${c.s(name)} and font size ${FONT_NAMES[font]}.")
+    }
+    m.height + m.depth
+}
+
+const LAP: f64 = 0.008
+
+priv fn Ctx.stacked_delimiter(mut c: Ctx, name: u32, height: f64, center: bool, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let p = pieces(name)
+    let top = c.piece_height(p.top, p.large, mode)?
+    let repeat = c.piece_height(p.repeat, p.large, mode)?
+    let bottom = c.piece_height(p.bottom, p.large, mode)?
+    let middle: f64 = 0.0
+    let factor: f64 = 1.0
+    if p.middle != 0 {
+        middle = c.piece_height(p.middle, p.large, mode)?
+        factor = 2.0
+    }
+    let least = top + bottom + middle
+    let count = max(0.0, ((height - least) / (factor * repeat)).ceil())
+    let real = least + count * factor * repeat
+    let axis = if center { AXIS * o.factor() } else { AXIS }
+    let depth = real / 2.0 - axis
+    let parts: Vec<Part> = []
+    if p.label != 0 {
+        let h = round(real * 1000.0)
+        let path = c.add(HBox { kind: .Tall, name: p.label, a: round((real - top - bottom) * 1000.0) })
+        let svg = c.svg([path])
+        c.attr(svg, S_width, .Em(p.width / 1000.0))
+        c.attr(svg, S_height, .Em(h / 1000.0))
+        c.attr(svg, S_viewBox, .ViewBox { w: p.width, h })
+        let wrap = c.svg_span([], svg, o)
+        c.boxes[wrap].height = h / 1000.0
+        c.style_em(wrap, S_width, p.width / 1000.0)
+        c.style_em(wrap, S_height, h / 1000.0)
+        parts.push(Part { id: wrap })
+    } else {
+        parts.push(c.glyph_part(p.bottom, p.large, mode, o)?)
+        parts.push(gap(0.0 - LAP))
+        if p.middle == 0 {
+            parts.push(c.inner_part(p.repeat, real - top - bottom + 2.0 * LAP, o))
+        } else {
+            let h = (real - top - bottom - middle) / 2.0 + 2.0 * LAP
+            parts.push(c.inner_part(p.repeat, h, o))
+            parts.push(gap(0.0 - LAP))
+            parts.push(c.glyph_part(p.middle, p.large, mode, o)?)
+            parts.push(gap(0.0 - LAP))
+            parts.push(c.inner_part(p.repeat, h, o))
+        }
+        parts.push(gap(0.0 - LAP))
+        parts.push(c.glyph_part(p.top, p.large, mode, o)?)
+    }
+    let new = o.base_style(STYLE_TEXT)
+    let inner = c.stack(parts, 0.0 - depth)
+    let wrap = c.span([S_delimsizing, S_mult], [inner], new)
+    c.style_wrap(wrap, STYLE_TEXT, o, classes)
+}
+
+/// \big and its larger brothers.
+pub fn Ctx.sized_delimiter(mut c: Ctx, delim: u32, size: u8, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let name = canonical(delim)
+    if growth(name) == .Always {
+        c.stacked_delimiter(name, DELIMITER_HEIGHT[size], false, o, mode, classes)?
+    } else {
+        c.large_delimiter(name, size, false, o, mode, classes)?
+    }
+}
+
+/// The first form of a delimiter that is higher than `height`.
+@derive(Copy)
+priv enum Form { Small(u8), Large(u8), Stack }
+
+priv fn Ctx.form(c: Ctx, name: u32, height: f64, grows: Growth, o: Options) -> Form fails { ParseError } {
+    // Small sizes start with small delimiters.
+    let step: u8 = match o.style >> 1 {
+        2 => 1
+        3 => 0
+        _ => 2
+    }
+    let unit = c.names.unit(drawn(name, .Math))
+    while step < 7 && !(step > 2 && grows == .Always) {
+        let small = step < 3
+        let font = if small { FONT_MAIN_REGULAR } else { FONT_SIZE1_REGULAR + step - 3 }
+        let .Some(m) = metric(font, unit, .Math) else {
+            fail internal("Unsupported symbol ${c.s(name)} and font size ${FONT_NAMES[font]}.")
+        }
+        let h = m.height + m.depth
+        if small { h *= o.base_style(6 - step * 2).factor() }
+        if h > height { return if small { .Small(6 - step * 2) } else { .Large(step - 2) } }
+        step += 1
+    }
+    if grows == .Never { .Large(4) } else { .Stack }
+}
+
+pub fn Ctx.custom_delimiter(mut c: Ctx, delim: u32, height: f64, center: bool, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let name = canonical(delim)
+    match c.form(name, height, growth(name), o)? {
+        .Small(style) => c.small_delimiter(name, style, center, o, mode, classes)?
+        .Large(size) => c.large_delimiter(name, size, center, o, mode, classes)?
+        .Stack => c.stacked_delimiter(name, height, center, o, mode, classes)?
+    }
+}
+
+/// A delimiter that covers a formula, as \left and \right want it.
+pub fn Ctx.fence(mut c: Ctx, delim: u32, height: f64, depth: f64, o: Options, mode: Mode, classes: [u32]) -> u32 fails { ParseError } {
+    let axis = AXIS * o.factor()
+    let far = max(height - axis, depth + axis)
+    let total = max(far / 500.0 * 901.0, 2.0 * far - 5.0 / PT_PER_EM)
+    c.custom_delimiter(delim, total, true, o, mode, classes)?
+}
+
+pub fn Ctx.null_delimiter(mut c: Ctx, o: Options, class: u32) -> u32 {
+    let id = if class == 0 { c.bare([S_nulldelimiter], []) } else { c.bare([class, S_nulldelimiter], []) }
+    c.sizing_classes(id, o.size, BASE_SIZE)
+    id
+}
+
+// ---- Roots ----
+
+@derive(Copy)
+pub struct RootImage { id: u32, rule: f64, advance: f64 }
+
+pub fn Ctx.root_image(mut c: Ctx, height: f64, o: Options) -> RootImage fails { ParseError } {
+    let new = o.base_sizing()
+    let form = c.form(C_surd, height * new.factor(), .Large, new)?
+    let k = new.factor()
+    let extra = max(0.0, c.set.min_rule_thickness - 0.04)
+    let path: u32 = 0
+    let shown: f64 = 0.0
+    let tex: f64 = 0.0
+    let view: f64 = 0.0
+    let width: u32 = 0
+    let advance: f64 = 0.0
+    match form {
+        .Small(_) => {
+            view = 1000.0 + 1000.0 * extra + 80.0
+            if height < 1.0 { k = 1.0 } else if height < 1.4 { k = 0.7 }
+            shown = (1.0 + extra + 0.08) / k
+            tex = (1.0 + extra) / k
+            path = 0
+            width = S_em_0853
+            advance = 0.833 / k
+        }
+        .Large(size) => {
+            let h = DELIMITER_HEIGHT[size]
+            view = 1080.0 * h
+            tex = (h + extra) / k
+            shown = (h + extra + 0.08) / k
+            path = size.to_u32()
+            width = S_em_102
+            advance = 1.0 / k
+        }
+        .Stack => {
+            shown = height + extra + 0.08
+            tex = height + extra
+            view = (1000.0 * height + extra).floor() + 80.0
+            path = 5
+            width = S_em_0742
+            advance = 1.056
+        }
+    }
+    let p = c.add(HBox { kind: .Root, name: path, a: 1000.0 * extra, b: view })
+    let svg = c.svg([p])
+    c.attr(svg, S_width, .Name(S_400em))
+    c.attr(svg, S_height, .Em(shown))
+    c.attr(svg, S_viewBox, .ViewBox { w: 400000.0, h: view })
+    c.attr(svg, S_preserveAspectRatio, .Name(S_xMinYMin_slice))
+    let id = c.svg_span([S_hide_tail], svg, o)
+    c.style(id, S_min_width, .Name(width))
+    c.boxes[id].height = tex
+    c.style_em(id, S_height, shown)
+    RootImage { id, rule: (0.04 + extra) * k, advance }
+}
+
+// ---- Arrows and braces that stretch ----
+
+const STRETCHY_FIELDS: u64 = 9
+
+/// The row of a label in the table: what KaTeX knows about it.
+priv fn stretchy_row(label: u32) -> Option<u64> {
+    for i in 0..STRETCHY.len() / STRETCHY_FIELDS {
+        if STRETCHY[i * STRETCHY_FIELDS].to_u32() == label { return .Some(i * STRETCHY_FIELDS) }
+    }
+    .None
+}
+
+/// The character MathML stretches for a label.
+pub fn stretchy_character(label: u32) -> u32 {
+    if stretchy_row(label) is .Some(r) { STRETCHY[r + 1].to_u32() } else { 0 }
+}
+
+/// `chars` is the number of characters under a wide accent.
+pub fn Ctx.stretchy(mut c: Ctx, label: u32, chars: u32, o: Options) -> u32 fails { ParseError } {
+    let id: u32 = 0
+    let height: f64 = 0.0
+    let least: f64 = 0.0
+    if label is C_widehat | C_widecheck | C_widetilde | C_utilde {
+        let tilde = label == C_widetilde || label == C_utilde
+        let step: u64 = if chars > 5 { 4 } else if chars < 2 { 1 } else if chars < 4 { 2 } else { 3 }
+        let hat_w: [f64; 5] = [0.0, 1062.0, 2364.0, 2364.0, 2364.0]
+        let hat_h: [f64; 5] = [0.0, 239.0, 300.0, 360.0, 420.0]
+        let hat_em: [f64; 5] = [0.0, 0.24, 0.3, 0.3, 0.42]
+        let tilde_w: [f64; 5] = [0.0, 600.0, 1033.0, 2339.0, 2340.0]
+        let tilde_h: [f64; 5] = [0.0, 260.0, 286.0, 306.0, 312.0]
+        let tilde_em: [f64; 5] = [0.0, 0.26, 0.286, 0.3, 0.34]
+        height = if tilde { tilde_em[step] } else { hat_em[step] }
+        let first = if tilde { P_tilde1 } else if label == C_widehat { P_widehat1 } else { P_widecheck1 }
+        let path = c.add(HBox { kind: .Path, name: first + step.to_u32() - 1 })
+        let svg = c.svg([path])
+        c.attr(svg, S_width, .Name(S_pct100))
+        c.attr(svg, S_height, .Em(height))
+        c.attr(svg, S_viewBox, if tilde { .ViewBox { w: tilde_w[step], h: tilde_h[step] } } else { .ViewBox { w: hat_w[step], h: hat_h[step] } })
+        c.attr(svg, S_preserveAspectRatio, .Name(S_none))
+        id = c.svg_span([], svg, o)
+    } else {
+        let .Some(r) = stretchy_row(label) else { fail internal("No SVG data for \"${c.s(label)}\".") }
+        let n = STRETCHY[r + 2].to_u64()
+        if n == 0 { fail internal("No SVG data for \"${c.s(label)}\".") }
+        least = STRETCHY[r + 6].to_f64() / 1000.0
+        let view = STRETCHY[r + 7].to_f64()
+        height = view / 1000.0
+        let spans: [u32; 3] = [0, 0, 0]
+        for i in 0..n {
+            let path = c.add(HBox { kind: .Path, name: STRETCHY[r + 3 + i].to_u32() })
+            let svg = c.svg([path])
+            // Three pieces lie left, middle and right; two left and right.
+            let align: u64 = if n == 1 { STRETCHY[r + 8].to_u64() } else if n == 2 { i * 2 } else { i }
+            let class = match n * 4 + i {
+                4 => S_hide_tail
+                8 => S_halfarrow_left
+                9 => S_halfarrow_right
+                12 => S_brace_left
+                13 => S_brace_center
+                _ => S_brace_right
+            }
+            c.attr(svg, S_width, .Name(S_400em))
+            c.attr(svg, S_height, .Em(height))
+            c.attr(svg, S_viewBox, .ViewBox { w: 400000.0, h: view })
+            c.attr(svg, S_preserveAspectRatio, .Name(if align == 0 { S_xMinYMin_slice } else if align == 1 { S_xMidYMin_slice } else { S_xMaxYMin_slice }))
+            spans[i] = c.svg_span([class], svg, o)
+            if n > 1 { c.style_em(spans[i], S_height, height) }
+        }
+        id = if n == 1 { spans[0] } else { c.span([S_katex_stretchy], spans[0..n], o) }
+    }
+    c.boxes[id].height = height
+    c.style_em(id, S_height, height)
+    if least > 0.0 { c.style_em(id, S_min_width, least) }
+    id
+}

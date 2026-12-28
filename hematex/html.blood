@@ -1,0 +1,1269 @@
+/// Turns nodes into boxes: TeX's rules for spacing, scripts, fractions and the rest, as KaTeX applies them.
+namespace hematex
+
+// ---- Spacing ----
+
+@derive(Copy, Eq)
+priv enum Extent { Partial, Whole, Root }
+
+/// The kind of atom a class names, 0 if none: 1 mord, 2 mop, 3 mbin, 4 mrel, 5 mopen, 6 mclose, 7 mpunct, 8 minner.
+priv fn atom_class(class: u32) -> u64 {
+    match class {
+        S_mord => 1
+        S_mop => 2
+        S_mbin => 3
+        S_mrel => 4
+        S_mopen => 5
+        S_mclose => 6
+        S_mpunct => 7
+        S_minner => 8
+        _ => 0
+    }
+}
+
+/// Spaces between atoms in mu, by left (rows) and right.
+const SPACES: [u8; 64] = [
+    0, 3, 4, 5, 0, 0, 0, 3
+    3, 3, 0, 5, 0, 0, 0, 3
+    4, 4, 0, 0, 4, 0, 0, 4
+    5, 5, 0, 0, 5, 0, 0, 5
+    0, 0, 0, 0, 0, 0, 0, 0
+    0, 3, 4, 5, 0, 0, 0, 3
+    3, 3, 0, 5, 3, 3, 3, 3
+    3, 3, 4, 5, 3, 0, 3, 3
+]
+
+/// The same in scripts, where only operators keep theirs.
+priv fn tight_space(left: u64, right: u64) -> u8 {
+    if right == 2 && (left == 1 || left == 2 || left == 6 || left == 8) { 3 }
+    else if right == 1 && left == 2 { 3 }
+    else { 0 }
+}
+
+/// A walk over the atoms of a formula, through groups that do not count as atoms themselves.
+priv struct Walk {
+    /// The boxes whose children are being walked, and how far.
+    holders: Vec<u32>
+    at: Vec<u32>
+    /// The atom before, and where to put something after it.
+    prev: u32
+    in_holder: u32
+    index: u32
+    glue: Options
+    cancel: bool
+    root: bool
+}
+
+priv fn Ctx.is_partial(c: Ctx, id: u32) -> bool {
+    match c.boxes[id].kind {
+        .Fragment | .Anchor => true
+        .Span => c.has_class(id, S_enclosing)
+        _ => false
+    }
+}
+
+priv fn Ctx.walk(mut c: Ctx, mut w: Walk, holder: u32) {
+    let level = w.holders.len()
+    w.holders.push(holder)
+    w.at.push(0)
+    while w.at[level] < c.boxes[holder].kids.len {
+        let id = c.at(c.boxes[holder].kids, w.at[level])
+        if c.is_partial(id) {
+            c.walk(mut w, id)
+            w.at[level] += 1
+            continue
+        }
+        let space = c.has_class(id, S_mspace)
+        if !space {
+            if w.cancel { c.cancel_binary(w.prev, id) } else { c.space_atoms(mut w, id) }
+            w.prev = id
+        } else if w.root && c.has_class(id, S_katex_newline) {
+            w.prev = c.bare([S_leftmost], [])
+        }
+        w.in_holder = holder
+        w.index = w.at[level]
+        w.at[level] += 1
+    }
+    w.holders.truncate(level)
+    w.at.truncate(level)
+}
+
+/// A binary operator without something on both sides is an ordinary symbol.
+priv fn Ctx.cancel_binary(mut c: Ctx, prev: u32, id: u32) {
+    let before = c.first_class(prev)
+    let now = c.first_class(id)
+    if before == S_mbin && (now is S_rightmost | S_mrel | S_mclose | S_mpunct) {
+        c.pool[c.boxes[prev].classes.start] = S_mord
+    } else if now == S_mbin && (before is S_leftmost | S_mbin | S_mopen | S_mrel | S_mop | S_mpunct) {
+        c.pool[c.boxes[id].classes.start] = S_mord
+    }
+}
+
+priv fn Ctx.space_atoms(mut c: Ctx, mut w: Walk, id: u32) {
+    let left = atom_class(c.first_class(w.prev))
+    let right = atom_class(c.first_class(id))
+    if left == 0 || right == 0 { return }
+    let mu = if c.has_class(id, S_mtight) { tight_space(left, right) } else { SPACES[(left - 1) * 8 + right - 1] }
+    if mu == 0 { return }
+    let glue = c.glue(c.measure(Size { number: mu.to_f64(), unit: .Mu }, w.glue), w.glue)
+    // Nothing before it: the space goes to the very front of the innermost group.
+    let holder = if w.in_holder == 0 { w.holders[w.holders.len() - 1] } else { w.in_holder }
+    c.kid(holder, if w.in_holder == 0 { 0 } else { w.index + 1 }, glue)
+    for k in 0..w.holders.len() {
+        if w.holders[k] == holder { w.at[k] += 1 }
+    }
+}
+
+priv fn Ctx.expression(mut c: Ctx, nodes: List, o: Options, extent: Extent) -> Vec<u32> fails { ParseError } {
+    c.expression_between(nodes, o, extent, S_leftmost, S_rightmost)?
+}
+
+/// Builds nodes side by side, with the spaces that TeX puts between atoms.
+priv fn Ctx.expression_between(mut c: Ctx, nodes: List, o: Options, extent: Extent, left: u32, right: u32) -> Vec<u32> fails { ParseError } {
+    let out: Vec<u32> = Vec.with_capacity(nodes.len.to_u64() + 2)
+    for i in 0..nodes.len {
+        let id = c.build(c.at(nodes, i), o)?
+        if c.boxes[id].kind == .Fragment {
+            let l = c.boxes[id].kids
+            for k in 0..l.len { out.push(c.at(l, k)) }
+        } else {
+            out.push(id)
+        }
+    }
+    c.join_symbols(mut out)
+    if extent == .Partial { return out }
+    let glue = o
+    if nodes.len == 1 {
+        let n = c.nodes[c.at(nodes, 0)]
+        if n.kind == .Sizing { glue = o.having_size(n.level) }
+        if n.kind == .Styling { glue = o.having_style(n.level) }
+    }
+    let first = c.span([left], [], o)
+    let last = c.span([right], [], o)
+    out.push(last)
+    let kids = c.list(out)
+    let holder = c.add(HBox { kind: .Fragment, kids })
+    for cancel in [true, false] {
+        let w = Walk { holders: [], at: [], prev: first, in_holder: 0, index: 0, glue, cancel, root: extent == .Root }
+        c.walk(mut w, holder)
+    }
+    let l = c.boxes[holder].kids
+    out.clear()
+    for i in 0..l.len - 1 { out.push(c.at(l, i)) }
+    out
+}
+
+// ---- Groups ----
+
+/// Builds a node in options `o` inside of `base`: if the size changes, the box says so.
+priv fn Ctx.build_in(mut c: Ctx, node: u32, o: Options, base: Options) -> u32 fails { ParseError } {
+    let id = c.build(node, o)?
+    if node == 0 || o.size == base.size { return id }
+    let wrap = c.bare([], [id])
+    c.sizing_classes(wrap, base.size, o.size)
+    c.dress(wrap, o)
+    let k = o.factor() / base.factor()
+    c.boxes[wrap].height *= k
+    c.boxes[wrap].depth *= k
+    wrap
+}
+
+pub fn Ctx.build(mut c: Ctx, node: u32, o: Options) -> u32 fails { ParseError } {
+    if node == 0 { return c.bare([], []) }
+    c.enter()?
+    let id = c.build_node(node, o)?
+    c.depth -= 1
+    id
+}
+
+priv fn Ctx.build_node(mut c: Ctx, node: u32, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    match n.kind {
+        .Mathord => c.ord(n.name, n.mode, true, o)?
+        .Textord => c.ord(n.name, n.mode, false, o)?
+        .Atom => c.math_symbol(n.name, n.mode, o, atom_family_class(n.level))?
+        .Spacing => c.build_spacing(n, o)?
+        .Ordgroup => {
+            if n.x {
+                let kids = c.expression(n.body, o, .Partial)?
+                return c.fragment(kids)
+            }
+            let kids = c.expression(n.body, o, .Whole)?
+            c.span([S_mord], kids, o)
+        }
+        .Supsub => c.build_scripts(node, o)?
+        .Color => c.partial(n.body, Options { color: n.name, ..o })?
+        .Text => {
+            let new = text_options(n.name, o)
+            let kids = c.expression(n.body, new, .Whole)?
+            c.span([S_mord, S_text], kids, new)
+        }
+        .Styling => {
+            let new = o.having_style(n.level)
+            if n.x { new = new.with_font(0) }
+            c.build_sized(n.body, new, o)?
+        }
+        .Sizing => c.build_sized(n.body, o.having_size(n.level), o)?
+        .Font => c.build(n.a, o.with_font(n.name))?
+        .Genfrac => c.build_fraction(n, o)?
+        .Sqrt => c.build_root(n, o)?
+        .Leftright => c.build_fenced(n, o)?
+        .Middle => {
+            if n.name == '.' { return c.null_delimiter(o, 0) }
+            let id = c.sized_delimiter(n.name, 1, o, n.mode, [])?
+            c.styles.push(o)
+            c.boxes[id].middle = n.name
+            c.boxes[id].middle_style = (c.styles.len() - 1).to_u32()
+            id
+        }
+        .Delimsizing => if n.name == '.' { c.bare([n.name2], []) } else { c.sized_delimiter(n.name, n.level, o, n.mode, [n.name2])? }
+        .Mclass => {
+            let kids = c.expression(n.body, o, .Whole)?
+            c.span([n.name], kids, o)
+        }
+        .Pmb => {
+            let kids = c.expression(n.body, o, .Whole)?
+            let id = c.span([n.name], kids, o)
+            c.style(id, S_text_shadow, .Name(S_shadow))
+            id
+        }
+        .Op => c.build_operator(node, 0, 0, false, o)?
+        .Operatorname => c.build_operator_name(node, 0, 0, false, o)?
+        .Accent => c.build_accent(node, 0, o)?
+        .AccentUnder => c.build_accent_under(n, o)?
+        .XArrow => c.build_arrow(n, o)?
+        .HorizBrace => c.build_brace(n, 0, false, o)?
+        .Array => c.build_array(n, o)?
+        .Kern => c.glue(c.length(n.a, o), o)
+        .Cr => {
+            let id = c.span([S_mspace], [], o)
+            if n.x {
+                c.class(id, S_katex_newline)
+                if n.a != 0 { c.style_em(id, S_margin_top, c.length(n.a, o)) }
+            }
+            id
+        }
+        .Lap => c.build_lap(n, o)?
+        .Mathchoice => c.partial(c.items(c.at(n.body, (o.style >> 1).to_u32())), o)?
+        .Htmlmathml => c.partial(c.items(n.a), o)?
+        .Phantom => c.partial(n.body, Options { phantom: true, ..o })?
+        .Hbox => c.partial(n.body, o.with_font(0))?
+        .Vphantom => {
+            let body = c.build(n.a, Options { phantom: true, ..o })?
+            let inner = c.bare([S_katex_inner], [body])
+            let fix = c.bare([S_katex_fix], [])
+            c.span([S_mord, S_rlap], [inner, fix], o)
+        }
+        .Overline => {
+            let body = c.build(n.a, o.cramped())?
+            let line = c.line(S_overline_line, o, 0.0)
+            let t = o.rule()
+            let stack = c.stack_from_first([Part { id: body }, gap(3.0 * t), Part { id: line }, gap(t)], 0.0)
+            c.span([S_mord, S_katex_overline], [stack], o)
+        }
+        .Underline => {
+            let body = c.build(n.a, o)?
+            let line = c.line(S_underline_line, o, 0.0)
+            let t = o.rule()
+            let stack = c.stack_from_top([gap(t), Part { id: line }, gap(3.0 * t), Part { id: body }], c.boxes[body].height)
+            c.span([S_mord, S_katex_underline], [stack], o)
+        }
+        .Raisebox => {
+            let body = c.build(n.b, o)?
+            c.stack_from_first([Part { id: body }], 0.0 - c.length(n.a, o))
+        }
+        .Vcenter => {
+            let body = c.build(n.a, o)?
+            let dy = 0.5 * ((c.boxes[body].height - AXIS) - (c.boxes[body].depth + AXIS))
+            c.stack_from_first([Part { id: body }], dy)
+        }
+        .Reflectbox => {
+            let body = c.build(n.a, o)?
+            c.span([S_mord, S_reflectbox], [body], o)
+        }
+        .Rule => c.build_rule(n, o)
+        .Smash => c.build_smash(n, o)?
+        .Enclose => c.build_enclosed(n, o)?
+        .Verb => c.build_verb(n, o)?
+        .Href => {
+            let kids = c.expression(n.body, o, .Partial)?
+            let kl = c.list(kids)
+            let id = c.add(HBox { kind: .Anchor, kids: kl })
+            c.fit(id)
+            c.dress(id, o)
+            c.attr(id, S_href, .Name(n.name))
+            id
+        }
+        .Html => c.build_html(n, o)?
+        .Includegraphics => c.build_graphics(n, o)
+        .Cdlabel => {
+            let body = c.build_in(n.a, o.having_style(sup_style(o.style)), o)?
+            let id = c.wrap_fragment(body, o)
+            c.class(id, if n.x { S_cd_label_left } else { S_cd_label_right })
+            c.style_em(id, S_bottom, 0.8 - c.boxes[id].depth)
+            c.boxes[id].height = 0.0
+            c.boxes[id].depth = 0.0
+            id
+        }
+        .Cdlabelparent => {
+            let body = c.build(n.a, o)?
+            let id = c.wrap_fragment(body, o)
+            c.class(id, S_cd_vert_arrow)
+            id
+        }
+        k => fail c.plain_error("Got group of unknown type: '${k.text()}'")
+    }
+}
+
+/// Nodes whose spacing is left to the group around them.
+priv fn Ctx.partial(mut c: Ctx, nodes: List, o: Options) -> u32 fails { ParseError } {
+    let kids = c.expression(nodes, o, .Partial)?
+    c.fragment(kids)
+}
+
+priv fn atom_family_class(level: u8) -> u32 {
+    match level {
+        0 => S_mbin
+        1 => S_mclose
+        2 => S_minner
+        3 => S_mopen
+        4 => S_mpunct
+        _ => S_mrel
+    }
+}
+
+pub fn text_options(command: u32, o: Options) -> Options {
+    match command {
+        0 | C_text => o.with_text_shape_if_named(command)
+        C_textrm | C_textnormal => Options { family: S_textrm, font: 0, ..o }
+        C_textsf => Options { family: S_textsf, font: 0, ..o }
+        C_texttt => Options { family: S_texttt, font: 0, ..o }
+        C_textbf => Options { weight: S_textbf, font: 0, ..o }
+        C_textmd => Options { weight: S_textmd, font: 0, ..o }
+        C_emph => Options { shape: if o.shape == S_textit { S_textup } else { S_textit }, font: 0, ..o }
+        C_textit => Options { shape: S_textit, font: 0, ..o }
+        _ => Options { shape: S_textup, font: 0, ..o }
+    }
+}
+
+/// \text takes KaTeX's last branch and so clears the shape; a text node without a command changes nothing.
+priv fn Options.with_text_shape_if_named(o: Options, command: u32) -> Options {
+    if command == 0 { o } else { Options { shape: 0, font: 0, ..o } }
+}
+
+priv fn Ctx.build_spacing(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    match n.name {
+        ' ' | '~' | C_space | C_space_word | C_nobreakspace => {
+            let class: u32 = if n.name == '~' || n.name == C_nobreakspace { S_nobreak } else { 0 }
+            if n.mode == .Text {
+                let id = c.ord(n.name, .Text, false, o)?
+                c.class(id, class)
+                return id
+            }
+            let glyph = c.math_symbol(n.name, n.mode, o, 0)?
+            c.span([S_mspace, class], [glyph], o)
+        }
+        C_nobreak => c.span([S_mspace, S_nobreak], [], o)
+        C_allowbreak => c.span([S_mspace, S_allowbreak], [], o)
+        _ => fail c.plain_error("Unknown type of space \"${c.s(n.name)}\"")
+    }
+}
+
+/// Nodes in another size: the classes that change it go on each box.
+priv fn Ctx.build_sized(mut c: Ctx, nodes: List, o: Options, base: Options) -> u32 fails { ParseError } {
+    let kids = c.expression(nodes, o, .Partial)?
+    let k = o.factor() / base.factor()
+    for id in kids {
+        let l = c.boxes[id].classes
+        let at: u32 = 0
+        while at < l.len && c.at(l, at) != S_katex_sizing { at += 1 }
+        if at == l.len {
+            c.sizing_classes(id, base.size, o.size)
+        } else if c.at(l, at + 1) == reset_class(o.size) {
+            c.pool[l.start + at + 1] = reset_class(base.size)
+        }
+        c.boxes[id].height *= k
+        c.boxes[id].depth *= k
+    }
+    c.fragment(kids)
+}
+
+priv fn Ctx.build_rule(mut c: Ctx, n: Node, o: Options) -> u32 {
+    let id = c.span([S_mord, S_katex_rule], [], o)
+    let width = c.length(n.b, o)
+    let height = c.length(n.c, o)
+    let shift = if n.a != 0 { c.length(n.a, o) } else { 0.0 }
+    c.style_em(id, S_border_right_width, width)
+    c.style_em(id, S_border_top_width, height)
+    c.style_em(id, S_bottom, shift)
+    c.boxes[id].width = width
+    c.boxes[id].height = height + shift
+    c.boxes[id].depth = 0.0 - shift
+    c.boxes[id].font_size = height * 1.125 * o.factor()
+    id
+}
+
+priv fn Ctx.strut(mut c: Ctx, height: f64, depth: f64) -> u32 {
+    let id = c.bare([S_katex_strut], [])
+    c.style_em(id, S_height, height + depth)
+    if depth != 0.0 { c.style_em(id, S_vertical_align, 0.0 - depth) }
+    id
+}
+
+priv fn Ctx.build_lap(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let body = c.build(n.a, o)?
+    let inner = if n.name == S_clap {
+        let plain = c.bare([], [body])
+        c.span([S_katex_inner], [plain], o)
+    } else {
+        c.bare([S_katex_inner], [body])
+    }
+    let fix = c.bare([S_katex_fix], [])
+    let id = c.span([n.name], [inner, fix], o)
+    let strut = c.strut(c.boxes[id].height, c.boxes[id].depth)
+    c.kid(id, 0, strut)
+    let thin = c.span([S_katex_thinbox], [id], o)
+    c.span([S_mord, S_katex_vbox], [thin], o)
+}
+
+priv fn Ctx.build_smash(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let body = c.build(n.a, o)?
+    let id = c.bare([], [body])
+    if !n.x && !n.y { return id }
+    if n.x { c.boxes[id].height = 0.0 }
+    if n.y { c.boxes[id].depth = 0.0 }
+    if n.x && n.y { return c.span([S_mord, S_katex_smash], [id], o) }
+    if n.x { c.boxes[body].height = 0.0 }
+    if n.y { c.boxes[body].depth = 0.0 }
+    let stack = c.stack_from_first([Part { id }], 0.0)
+    c.span([S_mord], [stack], o)
+}
+
+priv fn Ctx.build_verb(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let new = o.having_style(PLAIN_STYLE[o.style])
+    let text: str = c.s(n.name)
+    let kids: Vec<u32> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let len = char_at(text, i).len
+        let name = match text.byte(i) {
+            ' ' => if n.x { S_open_box } else { S_nbsp }
+            '~' => C_textasciitilde
+            _ => c.names.intern(text[i..i + len])
+        }
+        kids.push(c.symbol(name, FONT_TYPEWRITER_REGULAR, n.mode, new, [S_mord, S_texttt])?)
+        i += len
+    }
+    c.join_symbols(mut kids)
+    let id = c.bare([S_mord, S_text], kids)
+    c.sizing_classes(id, o.size, new.size)
+    c.dress(id, new)
+    id
+}
+
+priv fn Ctx.build_html(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let kids = c.expression(n.body, o, .Partial)?
+    let classes: Vec<u32> = [S_enclosing]
+    if n.name != 0 {
+        let text: str = c.s(n.name)
+        for word in text.trim().split(" ") {
+            if !word.is_empty() || text.trim().is_empty() { classes.push(c.name(word)) }
+        }
+    }
+    let id = c.span(classes, kids, o)
+    let p = n.name3
+    while p != 0 {
+        let prop = c.props[p]
+        for b in c.names.text(prop.key) {
+            if b <= ' ' || b == '"' || b == '\'' || b == '>' || b == '/' || b == '=' {
+                fail ParseError { message: "KaTeX parse error: Invalid attribute name '${c.s(prop.key)}'", internal: true }
+            }
+        }
+        c.attr(id, prop.key, prop.value)
+        p = prop.next
+    }
+    id
+}
+
+priv fn Ctx.build_graphics(mut c: Ctx, n: Node, o: Options) -> u32 {
+    let height = c.length(n.a, o)
+    let depth = if c.sizes[n.c].number > 0.0 { c.length(n.c, o) - height } else { 0.0 }
+    let width = if c.sizes[n.b].number > 0.0 { c.length(n.b, o) } else { 0.0 }
+    let classes = c.list([S_mord])
+    let id = c.add(HBox { kind: .Image, classes, height, depth })
+    c.style_em(id, S_height, height + depth)
+    if width > 0.0 { c.style_em(id, S_width, width) }
+    if depth > 0.0 { c.style_em(id, S_vertical_align, 0.0 - depth) }
+    c.attr(id, S_src, .Name(n.name))
+    c.attr(id, S_alt, .Name(n.name2))
+    id
+}
+
+// ---- Fractions and roots ----
+
+priv fn Ctx.build_fraction(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let top = c.build_in(n.a, o.having_style(NUM_STYLE[o.style]), o)?
+    if n.x {
+        c.boxes[top].height = max(c.boxes[top].height, 8.5 / PT_PER_EM)
+        c.boxes[top].depth = max(c.boxes[top].depth, 3.5 / PT_PER_EM)
+    }
+    let bottom = c.build_in(n.b, o.having_style(DEN_STYLE[o.style]), o)?
+    let line: u32 = 0
+    let width: f64 = 0.0
+    let spacing = o.rule()
+    if n.y {
+        line = c.line(S_frac_line, o, if n.c != 0 { c.length(n.c, o) } else { 0.0 })
+        width = c.boxes[line].height
+        spacing = width
+    }
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    let clearance: f64 = 0.0
+    if o.is_display() {
+        up = o.metric(0.677, 0.732, 0.925)
+        clearance = if width > 0.0 { 3.0 * spacing } else { 7.0 * spacing }
+        down = o.metric(0.686, 0.752, 1.025)
+    } else {
+        if width > 0.0 {
+            up = o.metric(0.394, 0.384, 0.387)
+            clearance = spacing
+        } else {
+            up = o.metric(0.444, 0.471, 0.504)
+            clearance = 3.0 * spacing
+        }
+        down = o.metric(0.345, 0.344, 0.532)
+    }
+    let depth = c.boxes[top].depth
+    let height = c.boxes[bottom].height
+    let frac: u32 = 0
+    if line == 0 {
+        let room = (up - depth) - (height - down)
+        if room < clearance {
+            up += 0.5 * (clearance - room)
+            down += 0.5 * (clearance - room)
+        }
+        frac = c.shifted_stack([Part { id: bottom, size: down }, Part { id: top, size: 0.0 - up }])
+    } else {
+        if (up - depth) - (AXIS + 0.5 * width) < clearance { up += clearance - ((up - depth) - (AXIS + 0.5 * width)) }
+        if (AXIS - 0.5 * width) - (height - down) < clearance { down += clearance - ((AXIS - 0.5 * width) - (height - down)) }
+        frac = c.shifted_stack([
+            Part { id: bottom, size: down }, Part { id: line, size: 0.0 - (AXIS - 0.5 * width) }, Part { id: top, size: 0.0 - up }
+        ])
+    }
+    let size = if o.is_display() { o.metric(2.39, 1.7, 1.98) }
+        else if o.style >= STYLE_SCRIPTSCRIPT { o.having_style(STYLE_SCRIPT).metric(1.01, 1.157, 1.42) }
+        else { o.metric(1.01, 1.157, 1.42) }
+    let left = if n.name == 0 { c.null_delimiter(o, S_mopen) } else { c.custom_delimiter(n.name, size, true, o, n.mode, [S_mopen])? }
+    let right = if n.x { c.bare([], []) }
+        else if n.name2 == 0 { c.null_delimiter(o, S_mclose) }
+        else { c.custom_delimiter(n.name2, size, true, o, n.mode, [S_mclose])? }
+    let middle = c.bare([S_mfrac], [frac])
+    c.span([S_mord], [left, middle, right], o)
+}
+
+priv fn Ctx.build_root(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let inner = c.build(n.a, o.cramped())?
+    if c.boxes[inner].height == 0.0 { c.boxes[inner].height = X_HEIGHT }
+    inner = c.wrap_fragment(inner, o)
+    let theta = o.rule()
+    let phi = if o.is_display() { X_HEIGHT } else { theta }
+    let clearance = theta + phi / 4.0
+    let height = c.boxes[inner].height
+    let depth = c.boxes[inner].depth
+    let image = c.root_image(height + depth + clearance + theta, o)?
+    let image_height = c.boxes[image.id].height
+    let below = image_height - image.rule
+    if below > height + depth + clearance { clearance = (clearance + below - height - depth) / 2.0 }
+    let shift = image_height - height - clearance - image.rule
+    c.style_em(inner, S_padding_left, image.advance)
+    let body = c.stack_from_first([
+        Part { id: inner, class: S_svg_align }, gap(0.0 - (height + shift)), Part { id: image.id }, gap(image.rule)
+    ], 0.0)
+    if n.b == 0 { return c.span([S_mord, S_sqrt], [body], o) }
+    let index = c.build_in(n.b, o.having_style(STYLE_SCRIPTSCRIPT), o)?
+    let raise = 0.6 * (c.boxes[body].height - c.boxes[body].depth)
+    let stack = c.stack_from_first([Part { id: index }], 0.0 - raise)
+    let wrap = c.bare([S_katex_root], [stack])
+    c.span([S_mord, S_sqrt], [wrap, body], o)
+}
+
+priv fn Ctx.build_fenced(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let kids = c.expression_between(n.body, o, .Whole, S_mopen, S_mclose)?
+    let height: f64 = 0.0
+    let depth: f64 = 0.0
+    for id in kids {
+        if c.boxes[id].middle == 0 {
+            height = max(height, c.boxes[id].height)
+            depth = max(depth, c.boxes[id].depth)
+        }
+    }
+    height *= o.factor()
+    depth *= o.factor()
+    let left = if n.name == '.' { c.null_delimiter(o, S_mopen) } else { c.fence(n.name, height, depth, o, n.mode, [S_mopen])? }
+    let all: Vec<u32> = Vec.with_capacity(kids.len() + 2)
+    all.push(left)
+    for id in kids {
+        let b = c.boxes[id]
+        all.push(if b.middle == 0 { id } else { c.fence(b.middle, height, depth, c.styles[b.middle_style], n.mode, [])? })
+    }
+    let paint = if n.name3 != 0 { Options { color: n.name3, ..o } } else { o }
+    let right = if n.name2 == '.' { c.null_delimiter(o, S_mclose) } else { c.fence(n.name2, height, depth, paint, n.mode, [S_mclose])? }
+    all.push(right)
+    c.span([S_minner], all, o)
+}
+
+// ---- Scripts ----
+
+/// The kind of atom at the right edge of a box.
+priv fn Ctx.right_class(c: Ctx, id: u32) -> u32 {
+    let at = id
+    while c.is_partial(at) && c.boxes[at].kids.len > 0 { at = c.at(c.boxes[at].kids, c.boxes[at].kids.len - 1) }
+    let class = c.first_class(at)
+    if atom_class(class) == 0 { S_mord } else { class }
+}
+
+priv fn Ctx.build_scripts(mut c: Ctx, node: u32, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    let b = c.nodes[n.a]
+    // Some bases place their scripts themselves.
+    if n.a != 0 {
+        match b.kind {
+            .Op => if b.x && (o.is_display() || b.y) { return c.build_operator(n.a, n.b, n.c, true, o)? }
+            .Operatorname => if b.y && (o.is_display() || b.x) { return c.build_operator_name(n.a, n.b, n.c, true, o)? }
+            .Accent => if c.is_character_box(b.a) { return c.build_accent(n.a, node, o)? }
+            .HorizBrace => if (n.c == 0) == b.x { return c.build_brace(b, if n.b != 0 { n.b } else { n.c }, n.b != 0, o)? }
+            _ => {}
+        }
+    }
+    let base = c.build(n.a, o)?
+    let single = n.a != 0 && c.is_character_box(n.a)
+    let sup: u32 = 0
+    let sub: u32 = 0
+    let up: f64 = 0.0
+    let down: f64 = 0.0
+    if n.b != 0 {
+        let new = o.having_style(SUP_STYLE[o.style])
+        sup = c.build_in(n.b, new, o)?
+        if !single { up = c.boxes[base].height - new.metric(0.386, 0.353, 0.494) * new.factor() / o.factor() }
+    }
+    if n.c != 0 {
+        let new = o.having_style(SUB_STYLE[o.style])
+        sub = c.build_in(n.c, new, o)?
+        if !single { down = c.boxes[base].depth + new.metric(0.05, 0.071, 0.1) * new.factor() / o.factor() }
+    }
+    let least = if o.style == STYLE_DISPLAY { o.metric(0.413, 0.503, 0.504) }
+        else if o.style & 1 == 1 { o.metric(0.289, 0.286, 0.294) }
+        else { o.metric(0.363, 0.431, 0.404) }
+    let right: Option<f64> = .Some(0.5 / PT_PER_EM / o.factor())
+    let left: Option<f64> = .None
+    if sub != 0 && (c.boxes[base].kind == .Symbol || (n.a != 0 && b.kind == .Op && (b.name is C_oiint | C_oiiint))) {
+        left = .Some(0.0 - c.boxes[base].italic)
+    }
+    let stack: u32 = 0
+    if sup != 0 && sub != 0 {
+        up = max(max(up, least), c.boxes[sup].depth + 0.25 * X_HEIGHT)
+        down = max(down, o.metric(0.247, 0.286, 0.4))
+        let gap_least = 4.0 * o.rule()
+        let sup_depth = c.boxes[sup].depth
+        let sub_height = c.boxes[sub].height
+        if (up - sup_depth) - (sub_height - down) < gap_least {
+            down = gap_least - (up - sup_depth) + sub_height
+            let psi = 0.8 * X_HEIGHT - (up - sup_depth)
+            if psi > 0.0 {
+                up += psi
+                down -= psi
+            }
+        }
+        stack = c.shifted_stack([Part { id: sub, size: down, left, right }, Part { id: sup, size: 0.0 - up, right }])
+    } else if sub != 0 {
+        down = max(max(down, o.metric(0.15, 0.143, 0.2)), c.boxes[sub].height - 0.8 * X_HEIGHT)
+        stack = c.stack_from_first([Part { id: sub, left, right }], down)
+    } else {
+        up = max(max(up, least), c.boxes[sup].depth + 0.25 * X_HEIGHT)
+        stack = c.stack_from_first([Part { id: sup, right }], 0.0 - up)
+    }
+    let class = c.right_class(base)
+    let scripts = c.bare([S_msupsub], [stack])
+    c.span([class], [base, scripts], o)
+}
+
+/// An operator with its limits above and below.
+priv fn Ctx.build_limits(mut c: Ctx, op: u32, sup: u32, sub: u32, o: Options, slant: f64, shift: f64) -> u32 fails { ParseError } {
+    let base = c.bare([], [op])
+    let single = sub != 0 && c.is_character_box(sub)
+    let above: u32 = 0
+    let below: u32 = 0
+    let above_gap: f64 = 0.0
+    let below_gap: f64 = 0.0
+    if sup != 0 {
+        above = c.build_in(sup, o.having_style(SUP_STYLE[o.style]), o)?
+        above_gap = max(0.111, 0.2 - c.boxes[above].depth)
+    }
+    if sub != 0 {
+        below = c.build_in(sub, o.having_style(SUB_STYLE[o.style]), o)?
+        below_gap = max(0.166, o.metric(0.6, 0.611, 0.611) - c.boxes[below].height)
+    }
+    let edge = o.metric(0.1, 0.143, 0.143)
+    let upper = Part { id: above, left: .Some(slant) }
+    let lower = Part { id: below, left: .Some(0.0 - slant) }
+    let b = Part { id: base }
+    let height = c.boxes[base].height
+    let depth = c.boxes[base].depth
+    let stack: u32 = 0
+    if above != 0 && below != 0 {
+        let bottom = edge + c.boxes[below].height + c.boxes[below].depth + below_gap + depth + shift
+        stack = c.stack([gap(edge), lower, gap(below_gap), b, gap(above_gap), upper, gap(edge)], 0.0 - bottom)
+    } else if below != 0 {
+        stack = c.stack_from_top([gap(edge), lower, gap(below_gap), b], height - shift)
+    } else if above != 0 {
+        stack = c.stack([b, gap(above_gap), upper, gap(edge)], 0.0 - (depth + shift))
+    } else {
+        return base
+    }
+    if below != 0 && slant != 0.0 && !single {
+        // Keeps a slanted integral's long limit away from what stands before it.
+        let spacer = c.glue(slant, o)
+        return c.span([S_mop, S_op_limits], [spacer, stack], o)
+    }
+    c.span([S_mop, S_op_limits], [stack], o)
+}
+
+priv fn Ctx.build_operator(mut c: Ctx, node: u32, sup: u32, sub: u32, limits: bool, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    let base: u32 = 0
+    let oval = n.z && (n.name is C_oiint | C_oiiint)
+    if n.z {
+        let large = o.is_display() && n.name != C_smallint
+        let glyph = if n.name == C_oiint { C_iint } else if n.name == C_oiiint { C_iiint } else { n.name }
+        base = c.symbol(glyph, if large { FONT_SIZE2_REGULAR } else { FONT_SIZE1_REGULAR }, .Math, o, [S_mop, S_op_symbol, if large { S_large_op } else { S_small_op }])?
+        if oval {
+            let italic = c.boxes[base].italic
+            let two = n.name == C_oiint
+            let ring = if large {
+                c.static_svg(if two { P_oiintSize2 } else { P_oiiintSize2 }, if two { 1.472 } else { 1.98 }, 0.659, o)
+            } else {
+                c.static_svg(if two { P_oiintSize1 } else { P_oiiintSize1 }, if two { 0.957 } else { 1.304 }, 0.499, o)
+            }
+            base = c.shifted_stack([Part { id: base }, Part { id: ring, size: if large { 0.08 } else { 0.0 } }])
+            let l = c.boxes[base].classes
+            c.insert(mut l, 0, S_mop)
+            c.boxes[base].classes = l
+            c.boxes[base].italic = italic
+        }
+    } else if n.name == 0 {
+        let kids = c.expression(n.body, o, .Whole)?
+        if kids.len() == 1 && c.boxes[kids[0]].kind == .Symbol {
+            base = kids[0]
+            if c.boxes[base].classes.len == 0 { c.class(base, S_mop) } else { c.pool[c.boxes[base].classes.start] = S_mop }
+        } else {
+            base = c.span([S_mop], kids, o)
+        }
+    } else {
+        let text: str = c.s(n.name)
+        let kids: Vec<u32> = []
+        for i in 1..text.len() { kids.push(c.math_symbol(text.byte(i).to_u32(), n.mode, o, 0)?) }
+        base = c.span([S_mop], kids, o)
+    }
+    let shift: f64 = 0.0
+    let slant: f64 = 0.0
+    if (c.boxes[base].kind == .Symbol || oval) && !n.w {
+        shift = (c.boxes[base].height - c.boxes[base].depth) / 2.0 - AXIS
+        slant = c.boxes[base].italic
+    }
+    if limits { return c.build_limits(base, sup, sub, o, slant, shift)? }
+    if shift != 0.0 {
+        c.style(base, S_position, .Name(S_relative))
+        c.style_em(base, S_top, shift)
+    }
+    base
+}
+
+/// One of KaTeX's fixed drawings.
+priv fn Ctx.static_svg(mut c: Ctx, path: u32, width: f64, height: f64, o: Options) -> u32 {
+    let p = c.add(HBox { kind: .Path, name: path })
+    let svg = c.svg([p])
+    c.attr(svg, S_width, .Em(width))
+    c.attr(svg, S_height, .Em(height))
+    c.attr(svg, S_style, .WidthEm(width))
+    c.attr(svg, S_viewBox, .ViewBox { w: 1000.0 * width, h: 1000.0 * height })
+    c.attr(svg, S_preserveAspectRatio, .Name(S_xMinYMin))
+    let id = c.svg_span([S_katex_overlay], svg, o)
+    c.boxes[id].height = height
+    c.style_em(id, S_height, height)
+    c.style_em(id, S_width, width)
+    id
+}
+
+priv fn Ctx.build_operator_name(mut c: Ctx, node: u32, sup: u32, sub: u32, limits: bool, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    let base: u32 = 0
+    if n.body.len > 0 {
+        let body = List {}
+        for i in 0..n.body.len {
+            let id = c.at(n.body, i)
+            let k = c.nodes[id]
+            // Everything that carries text becomes a letter.
+            if k.kind.is_symbol() { id = c.node(Node { kind: .Textord, mode: k.mode, name: k.name }) }
+            c.push(mut body, id)
+        }
+        let kids = c.expression(body, o.with_font(S_mathrm), .Whole)?
+        for id in kids {
+            if c.boxes[id].kind == .Symbol { c.plain_signs(c.boxes[id].kids) }
+        }
+        base = c.span([S_mop], kids, o)
+    } else {
+        base = c.span([S_mop], [], o)
+    }
+    if limits { c.build_limits(base, sup, sub, o, 0.0, 0.0)? } else { base }
+}
+
+/// The first minus and the first asterisk of a text as ASCII.
+pub fn Ctx.plain_signs(mut c: Ctx, text: List) {
+    let minus = false
+    let star = false
+    for i in 0..text.len {
+        let t = c.at(text, i)
+        if t == S_minus_sign && !minus {
+            c.pool[text.start + i] = '-'
+            minus = true
+        } else if t == S_asterisk_op && !star {
+            c.pool[text.start + i] = '*'
+            star = true
+        }
+    }
+}
+
+// ---- Accents, arrows and braces ----
+
+priv fn Ctx.base_symbol_skew(c: Ctx, id: u32) -> f64 {
+    let at = id
+    loop {
+        let b = c.boxes[at]
+        if b.kind == .Symbol { return b.skew }
+        if !(b.kind is .Span | .Anchor | .Fragment) || b.kids.len != 1 { return 0.0 }
+        at = c.at(b.kids, 0)
+    }
+}
+
+/// An accent; if `scripts` is not 0, it is the node that puts scripts on it.
+priv fn Ctx.build_accent(mut c: Ctx, node: u32, scripts: u32, o: Options) -> u32 fails { ParseError } {
+    let n = c.nodes[node]
+    let outer: u32 = 0
+    if scripts != 0 {
+        // The scripts are placed as if the accent were not there.
+        c.nodes[scripts].a = n.a
+        outer = c.build(scripts, o)?
+        c.nodes[scripts].a = node
+        if c.boxes[outer].kind != .Span { fail internal("Expected span<HtmlDomNode> but got [object Object].") }
+    }
+    let body = c.build(n.a, o.cramped())?
+    let skew = if n.y && c.is_character_box(n.a) { c.base_symbol_skew(body) } else { 0.0 }
+    let below = n.name == C_c
+    let height = c.boxes[body].height
+    let clearance = if below { height + c.boxes[body].depth } else { min(height, X_HEIGHT) }
+    let stack: u32 = 0
+    if n.x {
+        let base = c.nodes[n.a]
+        let mark = c.stretchy(n.name, if base.kind == .Ordgroup { base.body.len } else { 1 }, o)?
+        stack = c.stack_from_first([Part { id: body }, Part { id: mark, class: S_svg_align, skew: 2.0 * skew }], 0.0)
+    } else {
+        let accent: u32 = 0
+        let width: f64 = 0.471
+        if n.name == C_vec {
+            accent = c.static_svg(P_vec, 0.471, 0.714, o)
+        } else {
+            accent = c.ord(n.name, n.mode, false, o)?
+            if c.boxes[accent].kind != .Symbol { fail internal("Expected symbolNode but got [object Object].") }
+            c.boxes[accent].italic = 0.0
+            width = c.boxes[accent].width
+            if below { clearance += c.boxes[accent].depth }
+        }
+        let mark = c.bare([S_accent_body], [accent])
+        let full = n.name == C_textcircled
+        let left = skew
+        if full {
+            c.class(mark, S_accent_full)
+            clearance = height
+        } else {
+            left -= width / 2.0
+        }
+        c.style_em(mark, S_left, left)
+        if full { c.style(mark, S_top, .Name(S_dot2em)) }
+        stack = c.stack_from_first([Part { id: body }, gap(0.0 - clearance), Part { id: mark }], 0.0)
+    }
+    let wrap = c.span([S_mord, S_katex_accent], [stack], o)
+    if outer == 0 { return wrap }
+    c.pool[c.boxes[outer].kids.start] = wrap
+    c.boxes[outer].height = max(c.boxes[wrap].height, c.boxes[outer].height)
+    c.pool[c.boxes[outer].classes.start] = S_mord
+    outer
+}
+
+priv fn Ctx.build_accent_under(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let body = c.build(n.a, o)?
+    let base = c.nodes[n.a]
+    let mark = c.stretchy(n.name, if base.kind == .Ordgroup { base.body.len } else { 1 }, o)?
+    let kern: f64 = if n.name == C_utilde { 0.12 } else { 0.0 }
+    let stack = c.stack_from_top([Part { id: mark, class: S_svg_align }, gap(kern), Part { id: body }], c.boxes[body].height)
+    c.span([S_mord, S_accentunder], [stack], o)
+}
+
+priv fn Ctx.build_arrow(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let diagram = c.names.text(n.name).starts_with(b"\\\\")
+    let pad = if diagram { S_cd_arrow_pad } else { S_x_arrow_pad }
+    let upper = c.build_in(n.a, o.having_style(SUP_STYLE[o.style]), o)?
+    upper = c.wrap_fragment(upper, o)
+    c.class(upper, pad)
+    let lower: u32 = 0
+    if n.b != 0 {
+        lower = c.build_in(n.b, o.having_style(SUB_STYLE[o.style]), o)?
+        lower = c.wrap_fragment(lower, o)
+        c.class(lower, pad)
+    }
+    let arrow = c.stretchy(n.name, 1, o)?
+    let height = c.boxes[arrow].height
+    let up = 0.0 - AXIS - 0.5 * height - 0.111
+    if c.boxes[upper].depth > 0.25 || n.name == C_xleftequilibrium { up -= c.boxes[upper].depth }
+    let top = Part { id: upper, size: up }
+    let middle = Part { id: arrow, size: 0.0 - AXIS + 0.5 * height, class: S_svg_align }
+    let stack = if lower == 0 { c.shifted_stack([top, middle]) } else {
+        let down = 0.0 - AXIS + c.boxes[lower].height + 0.5 * height + 0.111
+        c.shifted_stack([top, middle, Part { id: lower, size: down }])
+    }
+    c.span([S_mrel, S_x_arrow], [stack], o)
+}
+
+/// \overbrace and its kin, with the script that names it.
+priv fn Ctx.build_brace(mut c: Ctx, n: Node, script: u32, is_sup: bool, o: Options) -> u32 fails { ParseError } {
+    let note: u32 = 0
+    if script != 0 {
+        note = c.build_in(script, o.having_style(if is_sup { SUP_STYLE[o.style] } else { SUB_STYLE[o.style] }), o)?
+    }
+    let body = c.build(n.a, o.base_style(STYLE_DISPLAY))?
+    let brace = c.stretchy(n.name, 1, o)?
+    let b = Part { id: brace, class: S_svg_align }
+    let class = if n.x { S_mover } else { S_munder }
+    let stack = if n.x { c.stack_from_first([Part { id: body }, gap(0.1), b], 0.0) } else {
+        c.stack([b, gap(0.1), Part { id: body }], 0.0 - (c.boxes[body].depth + 0.1 + c.boxes[brace].height))
+    }
+    if note != 0 {
+        let inner = c.span([S_minner, class], [stack], o)
+        stack = if n.x { c.stack_from_first([Part { id: inner }, gap(0.2), Part { id: note }], 0.0) } else {
+            c.stack([Part { id: note }, gap(0.2), Part { id: inner }],
+                0.0 - (c.boxes[inner].depth + 0.2 + c.boxes[note].height + c.boxes[note].depth))
+        }
+    }
+    c.span([S_minner, class], [stack], o)
+}
+
+// ---- Boxes around things ----
+
+priv fn Ctx.build_enclosed(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let body = c.build(n.a, o)?
+    let inner = c.wrap_fragment(body, o)
+    let single = c.is_character_box(n.a)
+    let cancel = n.name is C_cancel | C_bcancel | C_xcancel
+    let image: u32 = 0
+    let shift: f64 = 0.0
+    if n.name == C_sout {
+        image = c.bare([S_katex_stretchy, S_katex_sout], [])
+        c.boxes[image].height = o.rule() / o.factor()
+        shift = -0.5 * X_HEIGHT
+    } else if n.name == C_phase {
+        let line = c.measure(Size { number: 0.6, unit: .Pt }, o)
+        let clearance = c.measure(Size { number: 0.35, unit: .Ex }, o)
+        let scale = o.factor() / o.base_sizing().factor()
+        let angle = c.boxes[inner].height + c.boxes[inner].depth + line + clearance
+        c.style_em(inner, S_padding_left, angle / 2.0 + line)
+        let view = (1000.0 * angle * scale).floor()
+        let path = c.add(HBox { kind: .Phase, a: view })
+        let svg = c.svg([path])
+        c.attr(svg, S_width, .Name(S_400em))
+        c.attr(svg, S_height, .Em(view / 1000.0))
+        c.attr(svg, S_viewBox, .ViewBox { w: 400000.0, h: view })
+        c.attr(svg, S_preserveAspectRatio, .Name(S_xMinYMin_slice))
+        image = c.svg_span([S_hide_tail], svg, o)
+        c.style_em(image, S_height, angle)
+        shift = c.boxes[inner].depth + line + clearance
+    } else {
+        if cancel { if !single { c.class(inner, S_cancel_pad) } } else { c.class(inner, if n.name == C_angl { S_anglpad } else { S_boxpad }) }
+        let rule: f64 = 0.0
+        let top: f64 = if single { 0.2 } else { 0.0 }
+        let bottom = top
+        if n.name is C_fbox | C_colorbox | C_fcolorbox {
+            rule = max(0.04, c.set.min_rule_thickness)
+            top = 0.3 + if n.name == C_colorbox { 0.0 } else { rule }
+            bottom = top
+        } else if n.name == C_angl {
+            rule = max(o.rule(), c.set.min_rule_thickness)
+            top = 4.0 * rule
+            bottom = max(0.0, 0.25 - c.boxes[inner].depth)
+        }
+        let total = c.boxes[inner].height + c.boxes[inner].depth + top + bottom
+        if cancel {
+            let lines: Vec<u32> = []
+            for down in [true, false] {
+                if n.name == C_xcancel || down == (n.name == C_bcancel) {
+                    let l = c.add(HBox { kind: .Line })
+                    c.attr(l, S_x1, .Name('0'))
+                    c.attr(l, S_y1, .Name(if down { '0' } else { S_pct100 }))
+                    c.attr(l, S_x2, .Name(S_pct100))
+                    c.attr(l, S_y2, .Name(if down { S_pct100 } else { '0' }))
+                    c.attr(l, S_stroke_width, .Name(S_em_0046))
+                    lines.push(l)
+                }
+            }
+            let svg = c.svg(lines)
+            c.attr(svg, S_width, .Name(S_pct100))
+            c.attr(svg, S_height, .Em(total))
+            image = c.svg_span([], svg, o)
+        } else {
+            let label = if n.name == C_fbox { S_fbox } else if n.name == C_angl { S_angl } else if n.name == C_colorbox { S_colorbox } else { S_fcolorbox }
+            image = c.span([S_katex_stretchy, label], [], o)
+            if n.name == C_fbox && o.color != 0 { c.style(image, S_border_color, .Name(o.paint())) }
+        }
+        c.boxes[image].height = total
+        c.style_em(image, S_height, total)
+        if n.name == C_fbox || n.name == C_fcolorbox {
+            c.style(image, S_border_style, .Name(S_solid))
+            c.style_em(image, S_border_width, rule)
+        } else if n.name == C_angl && rule != 0.049 {
+            c.style_em(image, S_border_top_width, rule)
+            c.style_em(image, S_border_right_width, rule)
+        }
+        shift = c.boxes[inner].depth + bottom
+        if n.name2 != 0 {
+            c.style(image, S_background_color, .Name(n.name2))
+            if n.name3 != 0 { c.style(image, S_border_color, .Name(n.name3)) }
+        }
+    }
+    let stack = if n.name2 != 0 {
+        c.shifted_stack([Part { id: image, size: shift }, Part { id: inner }])
+    } else {
+        c.shifted_stack([Part { id: inner }, Part { id: image, size: shift, class: if cancel || n.name == C_phase { S_svg_align } else { 0 } }])
+    }
+    if cancel {
+        c.boxes[stack].height = c.boxes[inner].height
+        c.boxes[stack].depth = c.boxes[inner].depth
+        if !single { return c.span([S_mord, S_cancel_lap], [stack], o) }
+    }
+    c.span([S_mord], [stack], o)
+}
+
+// ---- Arrays ----
+
+@derive(Copy)
+priv struct Row { height: f64, depth: f64, at: f64, cells: List }
+
+@derive(Copy)
+priv struct Line { at: f64, dashed: bool }
+
+priv fn Ctx.column_gap(mut c: Ctx, width: f64) -> u32 {
+    let id = c.bare([S_arraycolsep], [])
+    c.style_em(id, S_width, width)
+    id
+}
+
+priv fn Ctx.build_array(mut c: Ctx, n: Node, o: Options) -> u32 fails { ParseError } {
+    let k = n.a
+    let separation = c.arrays[k].separation
+    let outer_space = c.arrays[k].outer_space
+    let thickness = max(0.04, c.set.min_rule_thickness)
+    let pt = 1.0 / PT_PER_EM
+    let col_sep = 5.0 * pt
+    if separation == .Small { col_sep = 0.2778 * (o.having_style(STYLE_SCRIPT).factor() / o.factor()) }
+    let skip = if separation == .Diagram { c.measure(Size { number: 3.0, unit: .Ex }, o) } else { 12.0 * pt }
+    let row_skip = c.arrays[k].stretch * skip
+    let strut_height = 0.7 * row_skip
+    let strut_depth = 0.3 * row_skip
+    let total: f64 = 0.0
+    let lines: Vec<Line> = []
+    let rows: Vec<Row> = []
+    let count = c.arrays[k].rows.len()
+    let columns: u32 = 0
+    for r in 0..count + 1 {
+        // The rules above this row, or below the last one.
+        let l = c.arrays[k].lines[r]
+        for i in 0..l.len {
+            if i > 0 { total += 0.25 }
+            lines.push(Line { at: total, dashed: c.at(l, i) == 1 })
+        }
+        if r == count { break }
+        let row = c.arrays[k].rows[r]
+        columns = std.num.max(columns, row.len)
+        let height = strut_height
+        let depth = strut_depth
+        let cells = List {}
+        for i in 0..row.len {
+            let id = c.build(c.at(row, i), o)?
+            depth = max(depth, c.boxes[id].depth)
+            height = max(height, c.boxes[id].height)
+            c.push(mut cells, id)
+        }
+        let extra: f64 = 0.0
+        if r < c.arrays[k].gaps.len() && c.arrays[k].gaps[r] != 0 {
+            extra = c.length(c.arrays[k].gaps[r], o)
+            if extra > 0.0 {
+                depth = max(depth, extra + strut_depth)
+                extra = 0.0
+            }
+        }
+        if c.arrays[k].jot && r + 1 < count { depth += 3.0 * pt }
+        total += height
+        rows.push(Row { height, depth, at: total, cells })
+        total += depth + extra
+    }
+    let offset = total / 2.0 + AXIS
+    let tags: Vec<Part> = []
+    let tagged = false
+    for t in c.arrays[k].tags { if !(t is .None) { tagged = true } }
+    if tagged {
+        for r in 0..count {
+            let id = match c.arrays[k].tags[r] {
+                .Auto => c.span([S_eqn_num], [], o)
+                .None => c.span([], [], o)
+                .Text(l) => {
+                    let kids = c.expression(l, o, .Whole)?
+                    c.span([], kids, o)
+                }
+            }
+            c.boxes[id].depth = rows[r].depth
+            c.boxes[id].height = rows[r].height
+            tags.push(Part { id, size: rows[r].at - offset })
+        }
+    }
+    let cols: Vec<u32> = []
+    let described = c.arrays[k].cols.len()
+    let d: u64 = 0
+    let i: u32 = 0
+    while i < columns || d < described {
+        let first = true
+        while d < described && c.arrays[k].cols[d].rule != 0 {
+            if !first { cols.push(c.column_gap(0.2)) }
+            let id = c.span([S_vertical_separator], [], o)
+            c.style_em(id, S_height, total)
+            c.style_em(id, S_border_right_width, thickness)
+            c.style(id, S_border_right_style, .Name(if c.arrays[k].cols[d].rule == '|' { S_solid } else { S_dashed }))
+            c.style(id, S_margin, .ZeroEm(0.0 - thickness / 2.0))
+            let shift = total - offset
+            if shift != 0.0 { c.style_em(id, S_vertical_align, 0.0 - shift) }
+            cols.push(id)
+            d += 1
+            first = false
+        }
+        if i < columns {
+            let col: Option<Column> = if d < described { .Some(c.arrays[k].cols[d]) } else { .None }
+            let before = col_sep
+            let after = col_sep
+            let align: u8 = 'c'
+            if col is .Some(x) {
+                before = x.before ?? col_sep
+                after = x.after ?? col_sep
+                align = x.align
+            }
+            if (i > 0 || outer_space) && before != 0.0 { cols.push(c.column_gap(before)) }
+            let parts: Vec<Part> = []
+            for r in rows {
+                if i >= r.cells.len { continue }
+                let id = c.at(r.cells, i)
+                c.boxes[id].depth = r.depth
+                c.boxes[id].height = r.height
+                parts.push(Part { id, size: r.at - offset })
+            }
+            let stack = c.shifted_stack(parts)
+            cols.push(c.bare([if align == 'l' { S_col_align_l } else if align == 'r' { S_col_align_r } else { S_col_align_c }], [stack]))
+            if (i + 1 < columns || outer_space) && after != 0.0 { cols.push(c.column_gap(after)) }
+        }
+        i += 1
+        d += 1
+    }
+    let table = c.bare([S_mtable], cols)
+    if lines.len() > 0 {
+        let solid = c.line(S_katex_hline, o, thickness)
+        let dashed = c.line(S_katex_hdashline, o, thickness)
+        let parts: Vec<Part> = [Part { id: table }]
+        let j = lines.len()
+        while j > 0 {
+            j -= 1
+            parts.push(Part { id: if lines[j].dashed { dashed } else { solid }, size: lines[j].at - offset })
+        }
+        table = c.shifted_stack(parts)
+    }
+    if tags.len() == 0 { return c.span([S_mord], [table], o) }
+    let numbers = c.shifted_stack(tags)
+    let column = c.span([S_katex_tag], [numbers], o)
+    c.fragment([table, column])
+}
+
+// ---- The whole formula ----
+
+/// A piece that is not broken across lines.
+priv fn Ctx.unbreakable(mut c: Ctx, kids: [u32], o: Options) -> u32 {
+    let id = c.span([S_katex_base], kids, o)
+    let strut = c.strut(c.boxes[id].height, c.boxes[id].depth)
+    c.kid(id, 0, strut)
+    id
+}
+
+pub fn Ctx.build_page(mut c: Ctx, tree: List, o: Options) -> u32 fails { ParseError } {
+    let tag = List {}
+    let body = tree
+    if tree.len == 1 && c.nodes[c.at(tree, 0)].kind == .Tag {
+        let t = c.nodes[c.at(tree, 0)]
+        body = t.body
+        tag = c.nodes[t.a].body
+    }
+    let has_tag = body.start != tree.start || body.len != tree.len
+    let all = c.expression(body, o, .Root)?
+    let number: u32 = 0
+    if all.len() == 2 && c.has_class(all[1], S_katex_tag) {
+        number = all[1]
+        all.truncate(1)
+    }
+    // Lines may break after relations and binary operators.
+    let out: Vec<u32> = []
+    let part: Vec<u32> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let id = all[i]
+        part.push(id)
+        if c.has_class(id, S_mbin) || c.has_class(id, S_mrel) || c.has_class(id, S_allowbreak) {
+            let stays = false
+            while i + 1 < all.len() && c.has_class(all[i + 1], S_mspace) && !c.has_class(all[i + 1], S_katex_newline) {
+                i += 1
+                part.push(all[i])
+                if c.has_class(all[i], S_nobreak) { stays = true }
+            }
+            if !stays {
+                out.push(c.unbreakable(part, o))
+                part.clear()
+            }
+        } else if c.has_class(id, S_katex_newline) {
+            part.truncate(part.len() - 1)
+            if part.len() > 0 {
+                out.push(c.unbreakable(part, o))
+                part.clear()
+            }
+            out.push(id)
+        }
+        i += 1
+    }
+    if part.len() > 0 { out.push(c.unbreakable(part, o)) }
+    let tag_box: u32 = 0
+    if has_tag {
+        let kids = c.expression(tag, o, .Whole)?
+        tag_box = c.unbreakable(kids, o)
+        c.boxes[tag_box].classes = c.list([S_katex_tag])
+        out.push(tag_box)
+    } else if number != 0 {
+        out.push(number)
+    }
+    let id = c.bare([S_katex_html], out)
+    c.attr(id, S_aria_hidden, .Name(S_true))
+    if tag_box != 0 {
+        let strut = c.at(c.boxes[tag_box].kids, 0)
+        c.style_em(strut, S_height, c.boxes[id].height + c.boxes[id].depth)
+        if c.boxes[id].depth != 0.0 { c.style_em(strut, S_vertical_align, 0.0 - c.boxes[id].depth) }
+    }
+    id
+}

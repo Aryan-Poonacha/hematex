@@ -1,0 +1,292 @@
+/// The way in: `render` for one formula, `Renderer` for many.
+namespace hematex
+
+/// Keeps its memory from one formula to the next.
+pub struct Renderer { priv c: Ctx }
+
+pub fn Renderer.new(move settings: Settings) -> Renderer { Renderer { c: Ctx.new(move settings) } }
+
+/// Writes the markup of a formula at the end of `out`. On failure `out` is as it was.
+pub fn Renderer.render_into(mut r: Renderer, tex: str, mut out: std.bytes.Bytes) fails { ParseError } {
+    let from = out.len()
+    r.c.reset()
+    r.c.src = tex.clone()
+    r.c.run(mut out) catch { ParseError { message, internal } => {
+        out.truncate(from)
+        if r.c.set.throw_on_error || internal { fail ParseError { message, internal } }
+        r.c.write_error(message, mut out)
+    } }
+}
+
+/// What KaTeX would have written to the console about the last formula.
+pub fn Renderer.warnings(r: Renderer) -> [str] { r.c.warnings.view_of() }
+
+pub fn render(tex: str, move settings: Settings) -> str fails { ParseError } {
+    let r = Renderer.new(move settings)
+    let out = std.bytes.Bytes.new()
+    r.render_into(tex, mut out)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Ctx.run(mut c: Ctx, mut out: std.bytes.Bytes) fails { ParseError } {
+    for i in 0..c.set.macros.len() {
+        let name = c.names.intern(c.set.macros[i].name)
+        let body = c.names.intern(c.set.macros[i].body)
+        let mark = c.toks.len()
+        let toks = c.keep(c.lex_name(body)?)
+        c.toks.truncate(mark)
+        let args: u32 = 0
+        let text = c.set.macros[i].body.replace("##", "")
+        while text.contains("#${args + 1}") { args += 1 }
+        c.define(name, Definition { toks, args }, false)
+    }
+    let tree = c.parse()?
+    c.depth = 0
+    let o = Options { style: if c.set.display { STYLE_DISPLAY } else { STYLE_TEXT } }
+    let math: u32 = 0
+    let page: u32 = 0
+    if c.set.output != .Html { math = c.build_math_page(tree, o)? }
+    c.depth = 0
+    if c.set.output != .Mathml { page = c.build_page(tree, o)? }
+    if c.set.output == .Mathml {
+        out.push_str("<span class=\"katex\">")
+        c.write_math(math, mut out)
+        out.push_str("</span>")
+        return
+    }
+    if c.set.display {
+        out.push_str("<span class=\"katex-display")
+        if c.set.leqno { out.push_str(" leqno") }
+        if c.set.fleqn { out.push_str(" fleqn") }
+        out.push_str("\">")
+    }
+    out.push_str("<span class=\"katex\">")
+    if math != 0 {
+        out.push_str("<span class=\"katex-mathml\">")
+        c.write_math(math, mut out)
+        out.push_str("</span>")
+    }
+    c.write_box(page, mut out)
+    out.push_str("</span>")
+    if c.set.display { out.push_str("</span>") }
+}
+
+priv fn Ctx.write_error(c: Ctx, message: str, mut out: std.bytes.Bytes) {
+    out.push_str("<span class=\"katex-error\" title=\"")
+    push_escaped(mut out, "ParseError: ")
+    push_escaped(mut out, message)
+    out.push_str("\" style=\"color:")
+    push_escaped(mut out, c.set.error_color)
+    out.push_str("\">")
+    let script = if c.src.is_empty() { 0 } else { script_class(first_unit(char_at(c.src, 0).cp)) }
+    if script != 0 {
+        out.push_str("<span class=\"")
+        out.push_bytes(c.names.text(script))
+        out.push_str("\">")
+    }
+    push_escaped(mut out, shown_source(c.src))
+    if script != 0 { out.push_str("</span>") }
+    out.push_str("</span>")
+}
+
+/// KaTeX composes these four letters itself, and loses the text around them: it then shows "undefined".
+priv fn shown_source(src: str) -> str {
+    for ch in src.chars() {
+        if ch is 0xec | 0xed | 0xee | 0xef {
+            return match src {
+                "\u{ec}" => "\u{131}\u{300}"
+                "\u{ed}" => "\u{131}\u{301}"
+                "\u{ee}" => "\u{131}\u{302}"
+                "\u{ef}" => "\u{131}\u{308}"
+                _ => "undefined"
+            }
+        }
+    }
+    src.clone()
+}
+
+// ---- Writing ----
+
+pub fn push_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b > '>' || !(b is '&' | '<' | '>' | '"' | '\'') { continue }
+        out.push_bytes(s[from..i])
+        out.push_str(match b {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            _ => "&#x27;"
+        })
+        from = i + 1
+    }
+    out.push_bytes(s[from..])
+}
+
+@inline
+priv fn Ctx.write_name(c: Ctx, name: u32, mut out: std.bytes.Bytes) {
+    if name > '>' && name < 128 { out.push_byte(name.to_u8()) } else { push_escaped(mut out, c.names.text(name)) }
+}
+
+priv fn Ctx.write_value(c: Ctx, v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Name(n) => c.write_name(n, mut out)
+        .Em(x) => push_em(mut out, x)
+        .WidthEm(x) => {
+            out.push_str("width:")
+            push_em(mut out, x)
+        }
+        .ZeroEm(x) => {
+            out.push_str("0 ")
+            push_em(mut out, x)
+        }
+        .CalcEm(x) => {
+            out.push_str("calc(100% - ")
+            push_em(mut out, x)
+            out.push_byte(')')
+        }
+        .ViewBox { w, h } => {
+            out.push_str("0 0 ")
+            push_number(mut out, w)
+            out.push_byte(' ')
+            push_number(mut out, h)
+        }
+    }
+}
+
+priv fn Ctx.write_attributes(c: Ctx, head: u32, mut out: std.bytes.Bytes) {
+    let p = head
+    while p != 0 {
+        let prop = c.props[p]
+        out.push_byte(' ')
+        out.push_bytes(c.names.text(prop.key))
+        out.push_str("=\"")
+        c.write_value(prop.value, mut out)
+        out.push_byte('"')
+        p = prop.next
+    }
+}
+
+priv fn Ctx.write_classes(c: Ctx, l: List, mut out: std.bytes.Bytes) {
+    out.push_str(" class=\"")
+    let first = true
+    for i in 0..l.len {
+        let name = c.at(l, i)
+        if name == 0 { continue }
+        if !first { out.push_byte(' ') }
+        c.write_name(name, mut out)
+        first = false
+    }
+    out.push_byte('"')
+}
+
+/// A slanted symbol also gets a margin for its slant.
+priv fn Ctx.write_style(c: Ctx, head: u32, italic: f64, mut out: std.bytes.Bytes) {
+    out.push_str(" style=\"")
+    if italic > 0.0 {
+        out.push_str("margin-right:")
+        push_em(mut out, italic)
+        out.push_byte(';')
+    }
+    let p = head
+    while p != 0 {
+        let prop = c.props[p]
+        out.push_bytes(c.names.text(prop.key))
+        out.push_byte(':')
+        c.write_value(prop.value, mut out)
+        out.push_byte(';')
+        p = prop.next
+    }
+    out.push_byte('"')
+}
+
+priv fn Ctx.write_box(c: Ctx, id: u32, mut out: std.bytes.Bytes) {
+    let b = c.boxes[id]
+    match b.kind {
+        .Symbol => {
+            let styled = b.style != 0 || b.italic > 0.0
+            let wrapped = b.classes.len > 0 || styled
+            if wrapped {
+                out.push_str("<span")
+                if b.classes.len > 0 { c.write_classes(b.classes, mut out) }
+                if styled { c.write_style(b.style, b.italic, mut out) }
+                out.push_byte('>')
+            }
+            for i in 0..b.kids.len { c.write_name(c.at(b.kids, i), mut out) }
+            if wrapped { out.push_str("</span>") }
+        }
+        .Span | .Anchor => {
+            out.push_str(if b.kind == .Span { "<span" } else { "<a" })
+            if b.classes.len > 0 { c.write_classes(b.classes, mut out) }
+            if b.style != 0 { c.write_style(b.style, 0.0, mut out) }
+            c.write_attributes(b.attrs, mut out)
+            out.push_byte('>')
+            for i in 0..b.kids.len { c.write_box(c.at(b.kids, i), mut out) }
+            out.push_str(if b.kind == .Span { "</span>" } else { "</a>" })
+        }
+        .Fragment => for i in 0..b.kids.len { c.write_box(c.at(b.kids, i), mut out) }
+        .Svg => {
+            out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+            c.write_attributes(b.attrs, mut out)
+            out.push_byte('>')
+            for i in 0..b.kids.len { c.write_box(c.at(b.kids, i), mut out) }
+            out.push_str("</svg>")
+        }
+        .Line => {
+            out.push_str("<line")
+            c.write_attributes(b.attrs, mut out)
+            out.push_str("/>")
+        }
+        .Image => {
+            out.push_str("<img")
+            c.write_attributes(b.attrs, mut out)
+            c.write_classes(b.classes, mut out)
+            c.write_style(b.style, 0.0, mut out)
+            out.push_str("/>")
+        }
+        .Mathml => {}
+        _ => {
+            out.push_str("<path d=\"")
+            c.write_path(b, mut out)
+            out.push_str("\"/>")
+        }
+    }
+}
+
+priv fn Ctx.write_math(c: Ctx, id: u32, mut out: std.bytes.Bytes) {
+    let n = c.math[id]
+    match n.kind {
+        .Text => for i in 0..n.kids.len { c.write_name(c.at(n.kids, i), mut out) }
+        .Fragment => for i in 0..n.kids.len { c.write_math(c.at(n.kids, i), mut out) }
+        .Space => {
+            let s = space_text(n.width)
+            if s.is_empty() {
+                out.push_str("<mspace width=\"")
+                push_em(mut out, n.width)
+                out.push_str("\"/>")
+            } else {
+                out.push_str("<mtext>")
+                out.push_str(s)
+                out.push_str("</mtext>")
+            }
+        }
+        .Element => {
+            let tag = c.names.text(n.tag)
+            out.push_byte('<')
+            out.push_bytes(tag)
+            c.write_attributes(n.attrs, mut out)
+            if n.class != 0 {
+                out.push_str(" class =\"")
+                out.push_bytes(c.names.text(n.class))
+                out.push_byte('"')
+            }
+            out.push_byte('>')
+            for i in 0..n.kids.len { c.write_math(c.at(n.kids, i), mut out) }
+            out.push_str("</")
+            out.push_bytes(tag)
+            out.push_byte('>')
+        }
+    }
+}
