@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/aryan-poonacha/hematex.svg)](https://bloodpkg.org/pkg/aryan-poonacha/hematex/)
+
 <h1 align="center"><img src="docs/card.png" alt="HemaTeX: KaTeX, rewritten in Blood" width="720"></h1>
 
 **[KaTeX](https://katex.org), rewritten in [Blood](https://blood-lang.org).** TeX maths in, HTML and MathML out: the same bytes as KaTeX 0.19.4, 8 times as fast.
