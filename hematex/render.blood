@@ -18,6 +18,8 @@ pub fn Renderer.render_into(mut r: Renderer, tex: str, mut out: std.bytes.Bytes)
     } }
 }
 
+pub fn Renderer.set_display(mut r: Renderer, on: bool) { r.c.set.display = on }
+
 /// What KaTeX would have written to the console about the last formula.
 pub fn Renderer.warnings(r: Renderer) -> [str] { r.c.warnings.view_of() }
 

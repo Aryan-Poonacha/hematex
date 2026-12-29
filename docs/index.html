@@ -6,7 +6,7 @@
 <title>HemaTeX: KaTeX, rewritten in Blood</title>
 <meta name="description" content="The maths renderer of the web, rewritten in Blood. The same bytes in a fraction of the time. Check it in your own browser.">
 <meta property="og:title" content="HemaTeX: KaTeX, rewritten in Blood">
-<meta property="og:description" content="103,559 formulas from arXiv. The same bytes. 8× the speed.">
+<meta property="og:description" content="103,559 formulas from arXiv. The same bytes, without JavaScript. Race them in your browser.">
 <meta property="og:image" content="https://aryan-poonacha.github.io/hematex/card.png">
 <meta property="og:url" content="https://aryan-poonacha.github.io/hematex/">
 <meta name="twitter:card" content="summary_large_image">
@@ -81,7 +81,7 @@ const examples = {
 const options = {displayMode: true};
 const attempt = (f, tex) => { try { return f(tex, options); } catch (e) { return "\u0000" + e.message; } };
 const theirs = (tex, o) => katex.renderToString(tex, {...o, strict: "ignore"});
-const render = await load("hematex.wasm");
+const {render} = await load("hematex.wasm");
 $("logo").innerHTML = render("\\textrm{\\textcolor{#b0101f}{Hema}\\TeX}".replace("#b0101f", matchMedia("(prefers-color-scheme: dark)").matches ? "#ff4d5a" : "#b0101f"));
 
 function show() {

@@ -1,0 +1,49 @@
+/// Options by the names KaTeX gives them, for callers that have text and not a `Settings`.
+namespace hematex
+
+pub struct BadOption { message: str }
+
+priv fn flag(name: str, value: str) -> bool fails { BadOption } {
+    match value {
+        "true" => true
+        "false" => false
+        _ => fail BadOption { message: "$name is true or false, not '$value'" }
+    }
+}
+
+priv fn number(name: str, value: str) -> f64 fails { BadOption } {
+    std.num.parse_f64(value) catch { _ => fail BadOption { message: "$name is a number, not '$value'" } }
+}
+
+/// `macro` takes `\name:body` and may be repeated.
+pub fn Settings.option(mut s: Settings, name: str, value: str) fails { BadOption } {
+    match name {
+        "displayMode" => s.display = flag(name, value)?
+        "output" => s.output = match value {
+            "htmlAndMathml" => .Both
+            "html" => .Html
+            "mathml" => .Mathml
+            _ => fail BadOption { message: "output is htmlAndMathml, html or mathml, not '$value'" }
+        }
+        "leqno" => s.leqno = flag(name, value)?
+        "fleqn" => s.fleqn = flag(name, value)?
+        "throwOnError" => s.throw_on_error = flag(name, value)?
+        "errorColor" => s.error_color = value.clone()
+        "macro" => {
+            let at = value.find(":") catch { NotFound { .. } => fail BadOption { message: "a macro is \\name:body, not '$value'" } }
+            s.macros.push(Macro { name: value[0..at].trim(), body: value[at + 1..].trim() })
+        }
+        "minRuleThickness" => s.min_rule_thickness = max(0.0, number(name, value)?)
+        "colorIsTextColor" => s.color_is_text_color = flag(name, value)?
+        "maxSize" => s.max_size = if value == "Infinity" { std.f64.MAX } else { max(0.0, number(name, value)?) }
+        "maxExpand" => s.max_expand = if value == "Infinity" { std.u64.MAX } else { max(0.0, number(name, value)?).to_u64() }
+        "strict" => s.strict = match value {
+            "true" | "error" => .Error
+            "warn" => .Warn
+            "false" | "ignore" => .Ignore
+            _ => fail BadOption { message: "strict is error, warn or ignore, not '$value'" }
+        }
+        "trust" => s.trust = flag(name, value)?
+        _ => fail BadOption { message: "there is no option '$name'" }
+    }
+}

@@ -11,22 +11,24 @@ const say = console.log;
 console.warn = console.error = console.log = () => {};
 const native = (list, ...flags) => {
     const r = spawnSync(bin, ["-0", "-q", ...flags], {input: list.map(f => f + "\0").join(""), maxBuffer: 2 ** 31 - 1});
-    if (r.status !== 0) throw new Error(`the program died: ${r.status} ${r.signal} ${r.stderr.toString().slice(0, 500)}`);
+    if (r.status > 1 || r.signal) throw new Error(`the program died: ${r.status} ${r.signal} ${r.stderr.toString().slice(0, 500)}`);
     return r.stdout.toString("utf8").split("\0").slice(0, -1);
 };
 const {instance: {exports: e}} = await WebAssembly.instantiate(fs.readFileSync(wasm), {});
 e.__wasm_call_ctors?.();
 const enc = new TextEncoder(), dec = new TextDecoder();
-const web = (tex, flags) => {
-    const b = enc.encode(tex), input = e.blood_alloc(b.length + 1, 16) >>> 0;
+const web = (tex, options) => {
+    const b = enc.encode(tex), o = enc.encode(options), input = e.blood_alloc(b.length + o.length + 1, 16) >>> 0;
     new Uint8Array(e.memory.buffer).set(b, input);
+    new Uint8Array(e.memory.buffer).set(o, input + b.length);
     let size = 1 << 16;
     for (;;) {
         const out = e.blood_alloc(size, 16) >>> 0;
-        const n = e.hematex_render(input, b.length, out, size, flags) >>> 0;
-        const s = n <= size ? dec.decode(new Uint8Array(e.memory.buffer, out, n)) : null;
+        const n = e.hematex_render(input, b.length, input + b.length, o.length, out, size) >>> 0;
+        const r = n <= size ? new Uint8Array(e.memory.buffer, out, n) : null;
+        const s = r && (r[0] ? "ParseError: " : "") + dec.decode(r.subarray(1));
         e.blood_free(out, size);
-        if (s !== null) { e.blood_free(input, b.length + 1); return s; }
+        if (s !== null) { e.blood_free(input, b.length + o.length + 1); return s; }
         size = n;
     }
 };
@@ -48,8 +50,8 @@ for (const [name, [a, b]] of Object.entries(nests)) {
     };
     const theirs = depth(t => { try { katex.renderToString(t); return true; } catch { return false; } });
     const ours = depth(t => !native([t])[0].startsWith("ParseError"));
-    const inWeb = depth(t => !web(t, 0).startsWith("ParseError"));
-    const deep = native([make(100000)])[0], deepWeb = web(make(100000), 0);
+    const inWeb = depth(t => !web(t, "").startsWith("ParseError"));
+    const deep = native([make(100000)])[0], deepWeb = web(make(100000), "");
     check(`nesting ${name}`, deep.startsWith("ParseError") && deepWeb === deep && ours === inWeb, `KaTeX ${theirs}, HemaTeX ${ours}`);
 }
 
@@ -58,7 +60,7 @@ let x = 7;
 const rnd = (n) => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
 const chars = [..."\\\\\\{}{}$&#^_~%()[]|'\"`-+=.,:;<>/ \n\t0129abcfxyzABC", "é", "î", "漢", "𝐀", "😀", "\u0301", "\u2028", "\ue000", "\u0001"];
 const garbage = Array.from({length: 40000}, () => Array.from({length: 1 + rnd(30)}, () => chars[rnd(chars.length)]).join(""));
-const sources = files.flatMap(f => fs.readFileSync(f, "utf8").split(f.endsWith(".lst") ? "\n" : "\0")).filter(Boolean);
+const sources = files.flatMap(f => fs.readFileSync(f, "utf8").split(f.endsWith("suite") ? "\0" : "\n")).filter(Boolean);
 for (let i = 0; i < 40000 && sources.length; i++) {
     const p = Array.from(sources[rnd(sources.length)]), at = rnd(p.length), n = rnd(8), to = rnd(p.length);
     garbage.push([...p.slice(0, at), ...(rnd(2) ? p.slice(to, to + n) : []), ...p.slice(at + (rnd(2) ? n : 0))].join(""));
@@ -76,6 +78,6 @@ check(`${clean.length - halved} pieces of garbage, against KaTeX`, different ===
 
 const some = sources.filter((_, i) => i % Math.ceil(sources.length / 30000) === 0);
 const a = native(some, "-d");
-const wrong = some.filter((t, i) => web(t, 1) !== a[i]);
+const wrong = some.filter((t, i) => web(t, "displayMode=true").replaceAll("\0", " ") !== a[i]);
 check(`${some.length} formulas, WebAssembly against the program`, wrong.length === 0, wrong.length ? JSON.stringify(wrong[0]) : "identical");
 process.exit(bad ? 1 : 0);

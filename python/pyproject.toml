@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hematex"
+version = "0.2.0"
+description = "KaTeX without JavaScript: TeX maths to HTML and MathML, the same bytes as KaTeX, for Sphinx, MkDocs and any HTML page"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "OFL.txt"]
+requires-python = ">=3.9"
+keywords = ["katex", "latex", "math", "mathml", "sphinx", "mkdocs"]
+classifiers = ["Framework :: Sphinx :: Extension", "Framework :: MkDocs", "Topic :: Text Processing :: Markup :: LaTeX"]
+
+[project.urls]
+Homepage = "https://github.com/Aryan-Poonacha/hematex"
+Demo = "https://aryan-poonacha.github.io/hematex/"
+
+[project.scripts]
+hematex = "hematex.__main__:main"
+
+[project.entry-points."mkdocs.plugins"]
+hematex = "hematex.mkdocs:HematexPlugin"
+
+[tool.setuptools]
+packages = ["hematex"]
+
+[tool.setuptools.package-data]
+hematex = ["hematex", "hematex.exe", "libhematex.so", "libhematex.dylib", "hematex.dll"]

@@ -58,6 +58,8 @@ if (isMainThread) {
     formulas.forEach((tex, i) => {
         let a;
         try { a = katex.renderToString(tex, {...options, macros: {...options.macros}}); } catch (e) { a = "ParseError: " + e.message; errors++; }
+        // The program separates its results with NUL, so it writes a space for one inside a result.
+        a = a.replaceAll("\0", " ");
         // KaTeX cuts characters beyond U+FFFF in half in some messages; HemaTeX keeps them whole.
         if (!a.isWellFormed()) { broken++; return; }
         const b = out[i] ?? `(nothing: exit ${r.status} ${r.signal} ${r.stderr.toString().slice(0, 300)})`;
