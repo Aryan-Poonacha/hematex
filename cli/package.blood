@@ -1,6 +1,6 @@
 Package {
     name: "command"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "command.main"
     caps: [.Env, .Fs, .Stdio]
     deps: [Dep { name: "hematex", caps: [] }]

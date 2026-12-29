@@ -3,7 +3,7 @@ import ctypes
 import os
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 KATEX_VERSION = "0.19.4"
 CSS = f"https://cdn.jsdelivr.net/npm/katex@{KATEX_VERSION}/dist/katex.min.css"
 

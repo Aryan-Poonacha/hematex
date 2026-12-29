@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hematex"
-version = "0.2.0"
+version = "0.2.1"
 description = "KaTeX without JavaScript: TeX maths to HTML and MathML, the same bytes as KaTeX, for Sphinx, MkDocs and any HTML page"
 readme = "README.md"
 license = "MIT"
@@ -15,6 +15,7 @@ classifiers = ["Framework :: Sphinx :: Extension", "Framework :: MkDocs", "Topic
 
 [project.urls]
 Homepage = "https://github.com/Aryan-Poonacha/hematex"
+Changes = "https://github.com/Aryan-Poonacha/hematex/releases"
 Demo = "https://aryan-poonacha.github.io/hematex/"
 
 [project.scripts]

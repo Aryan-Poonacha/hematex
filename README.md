@@ -19,7 +19,7 @@ That renders `\(..\)`, `\[..\]`, `$$..$$` and what Pandoc, Quarto, Sphinx, Zola 
 **Python**, for Linux (x86-64, ARM), macOS (Apple silicon) and Windows, with the `hematex` command included:
 
 ```sh
-pip install --no-index --find-links https://github.com/Aryan-Poonacha/hematex/releases/expanded_assets/v0.2.0 hematex
+pip install hematex
 ```
 
 ```python
@@ -44,7 +44,7 @@ echo '\sqrt{2}' | hematex -d > root.html
 
 **WebAssembly**: [`hematex.js`](docs/hematex.js) and `hematex.wasm`, which imports nothing.
 
-**Blood**: `blood pkg add github:Aryan-Poonacha/hematex@v0.2.0 --path hematex`, then `hematex.render("x^2", hematex.Settings { display: true })?`. No dependencies, no unsafe code, no capabilities.
+**Blood**: `blood pkg add github:Aryan-Poonacha/hematex@v0.2.1 --path hematex`, then `hematex.render("x^2", hematex.Settings { display: true })?`. No dependencies, no unsafe code, no capabilities.
 
 ## Should you use it?
 
