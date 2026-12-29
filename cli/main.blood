@@ -140,7 +140,7 @@ fn parse_args(args: Vec<str>) -> Job needs { std.sys.Fs } fails { Usage, hematex
                 "-q" | "--quiet" => job.quiet = true
                 "--dollars" => job.dollars = true
                 "--css" => job.css = value
-                "-V" | "--version" => job.done = .Some("0.2.0 (KaTeX 0.19.4)\n")
+                "-V" | "--version" => job.done = .Some("0.2.1 (KaTeX 0.19.4)\n")
                 "-h" | "--help" => job.done = .Some(HELP.clone())
                 _ => {
                     if !job.pages || name.starts_with("-") { fail Usage { message: "unknown option '$name'; see --help" } }
