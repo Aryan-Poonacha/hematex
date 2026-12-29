@@ -1,1 +1,1 @@
-**`pip install hematex`** now works: the Python package is on [PyPI](https://pypi.org/project/hematex/), for Linux (x86-64, ARM), macOS (Apple silicon) and Windows. The code is that of [0.2.0](https://github.com/Aryan-Poonacha/hematex/releases/tag/v0.2.0).
+**`pip install hematex`** now works: the Python package is on [PyPI](https://pypi.org/project/hematex/), for Linux (x86-64, ARM), macOS 15 or newer (Apple silicon) and Windows. The code is that of [0.2.0](https://github.com/Aryan-Poonacha/hematex/releases/tag/v0.2.0).

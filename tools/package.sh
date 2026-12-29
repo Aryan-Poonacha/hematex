@@ -8,7 +8,7 @@ mkdir -p dist
 case $name in
   linux-x86_64)   library=libhematex.so    tag=manylinux_2_34_x86_64  target=(--target x86_64-unknown-linux-musl); export BLOOD_CPU=x86-64-v2 ;;
   linux-arm64)    library=libhematex.so    tag=manylinux_2_34_aarch64 target=(--target aarch64-unknown-linux-musl) ;;
-  macos-arm64)    library=libhematex.dylib tag=macosx_11_0_arm64 ;;
+  macos-arm64)    library=libhematex.dylib tag=macosx_15_0_arm64 ;;
   windows-x86_64) library=hematex.dll      tag=win_amd64 program=hematex.exe; export BLOOD_CPU=x86-64-v2 ;;
 esac
 stage=$(mktemp -d)
