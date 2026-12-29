@@ -30,6 +30,6 @@ markdown_extensions:
 hematex html public/
 ```
 
-Pages need KaTeX's stylesheet of the same version, which all three add from jsDelivr. To host it yourself set `hematex_css`, the plugin's `css`, or `--css`.
+Pages need KaTeX's stylesheet **of version 0.19.4**: its classes had other names before. All three link it from jsDelivr. To host it yourself set `hematex_css`, the plugin's `css`, or `--css`, and update a copy that your site already has.
 
 Wheels: Linux (glibc 2.34 or later) on x86-64 and ARM, macOS on Apple silicon, Windows on x86-64. The [project page](https://github.com/Aryan-Poonacha/hematex) has the tests, the differences from KaTeX and the source, which is written in [Blood](https://blood-lang.org).

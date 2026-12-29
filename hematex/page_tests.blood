@@ -39,3 +39,23 @@ test "a second time changes nothing" {
     assert once.html.contains("href=\"x.css\"") && once.html.ends_with(" \\(\\nope\\)")
     assert r.render_page(once.html, false, "x.css").html == once.html
 }
+
+/// The number of stylesheets after rendering a page that links `link`.
+priv fn links(link: str) -> u64 {
+    let r = Renderer.new(Settings {})
+    r.render_page("<head><link rel=\"stylesheet\" href=\"$link\"></head>\\(x\\)", false, "x.css").html.split("<link").len() - 1
+}
+
+test "adds the stylesheet unless one fits" {
+    assert links("https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css") == 2
+    assert links("https://cdn.jsdelivr.net/npm/katex@0.19.4/dist/katex.min.css") == 1
+    assert links("/assets/katex.min.css") == 1
+    assert links("site.css") == 2
+}
+
+test "keeps the scripts of Pandoc and Quarto away from what is done" {
+    let r = Renderer.new(Settings {})
+    let page = r.render_page("<span class=\"math inline\">x</span><span class=\"math inline\">\\nope</span>", false, "")
+    assert page.html.starts_with("<span class=\"math-done inline\"><span class=\"katex\">")
+    assert page.html.ends_with("<span class=\"math inline\">\\nope</span>")
+}

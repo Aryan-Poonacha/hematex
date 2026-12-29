@@ -141,7 +141,7 @@ priv fn formula_at(s: str, at: u64, to: u64, dollars: bool) -> Option<Found> {
 }
 
 /// Renders the formulas of a page. `dollars` also takes `$..$`, which text about money has too.
-/// If the page has formulas and no KaTeX stylesheet, it gets a link to `css`.
+/// If the page has formulas and no KaTeX stylesheet that fits, it gets a link to `css`.
 pub fn Renderer.render_page(mut r: Renderer, html: str, dollars: bool, css: str) -> Page {
     let b: [u8] = html
     let n = b.len()
@@ -165,9 +165,15 @@ pub fn Renderer.render_page(mut r: Renderer, html: str, dollars: bool, css: str)
                     let inside = html[end..stop].trim()
                     // With delimiters, or with something else inside, it is like any other text.
                     if is_at(html, stop, "</${tag.name}") && !inside.is_empty() && formula_at(html, first_of(html, end), stop, true) is .None {
-                        out.push_bytes(b[i..end])
                         let display = tag.name == "div" || has_class(tag.class, "display") || has_class(tag.class, "math-display")
-                        r.render_part(html[end..stop], display, mut out, mut page)
+                        let mistakes = page.errors.len()
+                        let start = out.len()
+                        push_done(mut out, html[i..end])
+                        r.render_source(html[end..stop], html[end..stop], display, mut out, mut page)
+                        if page.errors.len() > mistakes {
+                            out.truncate(start)
+                            out.push_bytes(b[i..stop])
+                        }
                         i = stop
                         continue
                     }
@@ -197,13 +203,30 @@ pub fn Renderer.render_page(mut r: Renderer, html: str, dollars: bool, css: str)
         i = stop
     }
     let text = std.text.from_utf8_lossy(out.view_of())
-    let styled = css.is_empty() || html.contains(css) || html.contains("katex.min.css") || html.contains("katex.css")
+    let styled = css.is_empty() || html.contains(css) || has_own_style(html)
     if page.formulas > page.errors.len() && !styled {
         let at = std.text.find_fold_from(text, "</head", 0) catch { NotFound { .. } => 0 }
         text = "${text[0..at]}<link rel=\"stylesheet\" href=\"$css\">\n${text[at..]}"
     }
     page.html = text
     page
+}
+
+/// Whether the page has a KaTeX stylesheet that fits, or one of its own, whose version nobody can tell.
+/// The classes have other names in other versions, so one from the web must be of this version.
+priv fn has_own_style(html: str) -> bool {
+    let b: [u8] = html
+    for file in ["katex.min.css", "katex.css"] {
+        let i: u64 = 0
+        while std.text.find_sub_in(html, i, html.len(), file) is .Some(at) {
+            let from = at
+            while from > 0 && !(b[from - 1] is '"' | '\'' | '=' | '(' | ' ' | '\n') { from -= 1 }
+            let link = html[from..at]
+            if !link.contains("//") || link.contains("0.19.4") { return true }
+            i = at + 1
+        }
+    }
+    false
 }
 
 /// The first byte from `at` that is not a space.
@@ -228,8 +251,19 @@ priv fn after_span(s: str, at: u64) -> u64 {
     s.len()
 }
 
-priv fn Renderer.render_part(mut r: Renderer, source: str, display: bool, mut out: std.bytes.Bytes, mut page: Page) {
-    r.render_source(source, source, display, mut out, mut page)
+/// The tag with its class `math` as `math-done`. Pages of Pandoc and Quarto have a script that draws every
+/// `math` again when they load, and fails if that is drawn already.
+priv fn push_done(mut out: std.bytes.Bytes, tag: str) {
+    let b: [u8] = tag
+    let from: u64 = 0
+    while std.text.find_sub_in(tag, from, tag.len(), "math") is .Some(at) {
+        let end = at + 4
+        let whole = b[at - 1] is '"' | '\'' | '=' | ' ' | '\n' && b[end] is '"' | '\'' | '>' | ' ' | '\n'
+        out.push_bytes(b[from..end])
+        if whole { out.push_str("-done") }
+        from = end
+    }
+    out.push_bytes(b[from..])
 }
 
 /// `whole` is the source with its delimiters, for when it has to stay.

@@ -12,7 +12,7 @@ Pages then show their formulas at once, with no script. Build your site as alway
 hematex html public/
 ```
 
-That renders `\(..\)`, `\[..\]`, `$$..$$` and what Pandoc, Quarto, Sphinx, Zola and MkDocs mark as maths, in place, and adds KaTeX's stylesheet where it is missing. Code blocks and prices in dollars stay as they are, a second run changes nothing, and a formula with a mistake is reported and left alone.
+That renders `\(..\)`, `\[..\]`, `$$..$$` and what Pandoc, Quarto, Sphinx, Zola and MkDocs mark as maths, in place, and links KaTeX's stylesheet where there is none of this version. Code blocks and prices in dollars stay as they are, a second run changes nothing, and a formula with a mistake is reported and left alone.
 
 ## Install
 
