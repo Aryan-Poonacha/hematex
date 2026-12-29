@@ -16,7 +16,7 @@ That renders `\(..\)`, `\[..\]`, `$$..$$` and what Pandoc, Quarto, Sphinx, Zola 
 
 ## Install
 
-**Python**, for Linux (x86-64, ARM), macOS (Apple silicon) and Windows, with the `hematex` command included:
+**Python**, for Linux (x86-64, ARM), macOS 15 or newer (Apple silicon) and Windows, with the `hematex` command included:
 
 ```sh
 pip install hematex
