@@ -15,6 +15,7 @@ const SETS = {
     soft: [{displayMode: true, throwOnError: false}, ["-d", "-t"]],
     trust: [{displayMode: true, trust: true, strict: false}, ["-d", "-T", "-q"]],
     strict: [{displayMode: true, strict: true}, ["-d", "-S"]],
+    strictsoft: [{displayMode: true, strict: true, throwOnError: false}, ["-d", "-S", "-t"]],
     rules: [{displayMode: true, minRuleThickness: 0.07, maxSize: 5, leqno: true, fleqn: true}, ["-d", "--min-rule-thickness", "0.07", "-s", "5", "--leqno", "--fleqn"]],
     macros: [{displayMode: true, colorIsTextColor: true, macros: {"\\RR": "\\mathbb{R}", "\\pair": "\\langle #1,#2\\rangle", "x": "\\hat{y}"}},
         ["-d", "-b", "-m", "\\RR:\\mathbb{R}", "-m", "\\pair:\\langle #1,#2\\rangle", "-m", "x:\\hat{y}"]],

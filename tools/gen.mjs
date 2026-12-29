@@ -238,8 +238,11 @@ arr("MACRO_ARGS", "u8", macros.map(m => m.args));
 arr("MACRO_SRC", "u16", macros.map(m => m.src));
 arr("MACRO_START", "u16", [...macros.map(m => m.at), tokens.length]);
 arr("TOKEN_NAME", "u16", tokens.map(t => t.t));
-arr("TOKEN_FROM", "u8", tokens.map(t => t.s));
-arr("TOKEN_TO", "u8", tokens.map(t => t.e));
+// KaTeX counts UTF-16 units, the port counts bytes.
+const bytesTo = (key) => macros.flatMap((m, i) => tokens.slice(m.at, macros[i + 1]?.at ?? tokens.length)
+    .map(t => Buffer.byteLength(names[m.src].slice(0, t[key]))));
+arr("TOKEN_FROM", "u8", bytesTo("s"));
+arr("TOKEN_TO", "u8", bytesTo("e"));
 arr("METRIC_DENSE", "u16", dense);
 arr("METRIC_FONT", "u16", fontStart);
 arr("METRIC_CP", "u16", cps);

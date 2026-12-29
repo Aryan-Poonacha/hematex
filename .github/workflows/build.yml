@@ -37,7 +37,7 @@ jobs:
           if command -v sha256sum > /dev/null; then sha256sum -c --ignore-missing SHA256SUMS.txt; else shasum -a 256 -c --ignore-missing SHA256SUMS.txt; fi
           case ${{ matrix.name }} in windows*) 7z x blood-*.zip > /dev/null ;; *) tar xzf blood-*.tar.gz ;; esac
           chmod -R go-w .
-          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD" >> "$GITHUB_PATH"; else echo "$PWD" >> "$GITHUB_PATH"; fi
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD/bin" >> "$GITHUB_PATH"; else echo "$PWD" >> "$GITHUB_PATH"; fi
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 musl-dev
             echo BLOOD_CC=clang-19 >> "$GITHUB_ENV"
@@ -52,8 +52,8 @@ jobs:
         run: |
           mkdir k && tar xzf dist/hematex-*.tar.gz -C k && (cd k && npm install --silent katex@0.19.4)
           node -e 'process.stdout.write(JSON.parse(fs.readFileSync("docs/formulas.json")).join("\0"))' > k/formulas
-          bin=$(ls k/hematex k/hematex.exe 2> /dev/null | head -1)
-          KATEX_DIR=$PWD/k node tools/compare.mjs k/formulas --sep=nul --bin="$bin" --jobs=2 --set=inline,display,html,mathml,soft,trust,strict,rules,macros
+          bin=k/hematex; [ -f $bin ] || bin=k/hematex.exe
+          KATEX_DIR=$PWD/k node tools/compare.mjs k/formulas --sep=nul --bin=$bin --jobs=2 --set=inline,display,html,mathml,soft,trust,strict,strictsoft,rules,macros
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

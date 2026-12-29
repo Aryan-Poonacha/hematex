@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 import hematex
@@ -22,6 +23,23 @@ class Render(unittest.TestCase):
             hematex.render("x", nope=True)
         self.assertIn("#cc0000", hematex.render(r"\nope", throwOnError=False))
         self.assertIn("katex-error", hematex.render(r"\frac", throwOnError=False))
+
+    def test_hostile_input(self):
+        # Each platform and thread has another size of stack.
+        for formula in ("{" * 100000, r"\left(" * 100000, r"\begin{matrix}" * 5000, r"\boxed{" * 5000, r"\def\a#1{\a{#1#1}}\a x"):
+            seen = []
+            def attempt():
+                try:
+                    hematex.render(formula)
+                except hematex.ParseError as error:
+                    seen.append(str(error))
+            attempt()
+            thread = threading.Thread(target=attempt)
+            thread.start()
+            thread.join()
+            self.assertEqual(len(seen), 2)
+            done = subprocess.run([sys.executable, "-m", "hematex"], input=formula.encode(), capture_output=True)
+            self.assertEqual(done.returncode, 1, done.stderr[-300:])
 
     def test_large_result(self):
         self.assertGreater(len(hematex.render("x+" * 5000 + "x")), 500000)

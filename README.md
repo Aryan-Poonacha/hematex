@@ -62,8 +62,8 @@ Not "looks the same". [`tools/check.sh`](tools/check.sh) compares the output wit
 | --- | ---: | ---: |
 | [im2latex-100k](https://doi.org/10.5281/zenodo.56198), from arXiv papers | 103,559 | 0 |
 | The same without `\label` and `\mbox`, which KaTeX refuses | 103,559 | 0 |
-| Every string in KaTeX's own tests and documentation, in 9 settings each | 4,522 | 0 |
-| Random formulas from every command, symbol and environment, in 3 settings each | 69,581 | 0 |
+| Every string in KaTeX's own tests and documentation, in 10 settings each | 4,522 | 0 |
+| Random formulas from every command, symbol and environment, in 3 or 4 settings each | 69,581 | 0 |
 | Random characters, and real formulas with pieces cut, doubled and swapped | 79,499 | 0 |
 
 Two kinds of input are left out of these counts, because the results differ on purpose: under 1% of the random formulas. See [Differences](#differences). Every change is also compared on 1,000 formulas on [each platform](.github/workflows/build.yml).
@@ -100,6 +100,7 @@ In Chrome the WebAssembly module is 2 to 2.5 times as fast as KaTeX.
 ## Differences
 
 - Formulas may nest about 40 to 250 levels deep, depending on the command; then there is an error. KaTeX goes several times deeper, until JavaScript's stack overflows.
+- A macro that doubles its argument again and again gets an error. KaTeX fills the memory. (Text from strangers still deserves a time limit, as with KaTeX.)
 - Characters that KaTeX cuts in half in error messages stay whole.
 - `trust` and `strict` take no functions, only values, and macros only text. `\message` and `\show` print nothing. There is no `globalGroup`: macros defined with `\gdef` do not outlive their formula. KaTeX's extensions (mhchem, auto-render and so on) are not included.
 - `--lines` and `--null` write a space for a separator inside a result, so that results can be told apart.
