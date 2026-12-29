@@ -4,4 +4,4 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p bin
 blood build command.main -o bin/hematex
-BLOOD_WASM_LD=$PWD/web/wasm-ld.sh blood build web --target wasm32-unknown-unknown --emit cdylib --opt 2 -o bin/hematex.wasm
+BLOOD_WASM_LD=$PWD/capi/wasm-ld.sh blood build capi --target wasm32-unknown-unknown --emit cdylib --opt 2 -o bin/hematex.wasm

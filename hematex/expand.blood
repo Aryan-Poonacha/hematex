@@ -309,6 +309,10 @@ priv fn Ctx.expand_definition(mut c: Ctx, d: Definition) fails { ParseError } {
     if d.args == 0 && !d.has_delims { c.push_run(body) } else { c.paste(body, d.args, d.delims, d.has_delims)? }
 }
 
+/// How many tokens macros may leave waiting. A macro that doubles its argument would fill the memory in
+/// a few dozen of the 1000 expansions, which is what happens to KaTeX.
+const MAX_WAITING: u64 = 262144
+
 /// Reads the arguments and pushes the body with them in place of #1 to #9.
 priv fn Ctx.paste(mut c: Ctx, body: Run, args: u32, delims: List, has_delims: bool) fails { ParseError } {
     let at: u32 = 0
@@ -357,6 +361,7 @@ priv fn Ctx.paste(mut c: Ctx, body: Run, args: u32, delims: List, has_delims: bo
                 let a = c.toks[r.start + j]
                 c.toks.push(a)
             }
+            if c.toks.len() + c.stack.len() > MAX_WAITING { fail c.plain_error("Too many expansions: a macro makes its argument too long") }
         } else {
             fail c.error("Not a valid argument number", t.loc)
         }

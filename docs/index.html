@@ -6,7 +6,7 @@
 <title>HemaTeX: KaTeX, rewritten in Blood</title>
 <meta name="description" content="The maths renderer of the web, rewritten in Blood. The same bytes in a fraction of the time. Check it in your own browser.">
 <meta property="og:title" content="HemaTeX: KaTeX, rewritten in Blood">
-<meta property="og:description" content="103,559 formulas from arXiv. The same bytes. 8× the speed.">
+<meta property="og:description" content="103,559 formulas from arXiv. The same bytes, without JavaScript. Race them in your browser.">
 <meta property="og:image" content="https://aryan-poonacha.github.io/hematex/card.png">
 <meta property="og:url" content="https://aryan-poonacha.github.io/hematex/">
 <meta name="twitter:card" content="summary_large_image">
@@ -64,7 +64,7 @@ a { color: var(--blood); }
 
 <video controls preload="none" poster="card.png" src="hematex.mp4"></video>
 
-<footer>The full test covers 103,559 formulas, KaTeX's own test suite and 284,724 random ones. <a href="https://github.com/Aryan-Poonacha/hematex">Code, method and findings on GitHub</a>. KaTeX is by Khan Academy and contributors; HemaTeX is an independent port, under the same MIT licence. The formulas are from <a href="https://doi.org/10.5281/zenodo.56198">im2latex-100k</a>.</footer>
+<footer>The full test covers 103,559 formulas, KaTeX's own test suite and 69,581 random ones. <a href="https://github.com/Aryan-Poonacha/hematex">Code, method and findings on GitHub</a>. KaTeX is by Khan Academy and contributors; HemaTeX is an independent port, under the same MIT licence. The formulas are from <a href="https://doi.org/10.5281/zenodo.56198">im2latex-100k</a>.</footer>
 </main>
 <script src="katex/katex.min.js"></script>
 <script type="module">
@@ -81,7 +81,7 @@ const examples = {
 const options = {displayMode: true};
 const attempt = (f, tex) => { try { return f(tex, options); } catch (e) { return "\u0000" + e.message; } };
 const theirs = (tex, o) => katex.renderToString(tex, {...o, strict: "ignore"});
-const render = await load("hematex.wasm");
+const {render} = await load("hematex.wasm");
 $("logo").innerHTML = render("\\textrm{\\textcolor{#b0101f}{Hema}\\TeX}".replace("#b0101f", matchMedia("(prefers-color-scheme: dark)").matches ? "#ff4d5a" : "#b0101f"));
 
 function show() {
@@ -91,18 +91,19 @@ function show() {
     $("view").className = ours[0] === "\u0000" ? "bad" : "";
     if (ours[0] === "\u0000") $("view").textContent = ours.slice(1); else $("view").innerHTML = ours;
     const a = time(render), b = time(theirs);
-    $("proof").innerHTML = `HemaTeX <b>${a.toFixed(0)} µs</b>, KaTeX ${b.toFixed(0)} µs. ${same ? `The same ${new Blob([ours]).size.toLocaleString("en")} bytes.` : "<b>Not the same: please report this formula.</b>"}`;
+    $("proof").innerHTML = `HemaTeX <b>${a.toFixed(0)} µs</b>, KaTeX ${b.toFixed(0)} µs. ${same ? `The same ${new Blob([ours]).size.toLocaleString("en")} bytes.` : "<b>Not the same.</b> Unless it is one of the <a href=\"https://github.com/Aryan-Poonacha/hematex#differences\">known differences</a>, please <a href=\"https://github.com/Aryan-Poonacha/hematex/issues/new\">report it</a>."}`;
 }
 for (const [name, tex] of Object.entries(examples)) {
     const b = document.createElement("button");
     b.textContent = name;
-    b.onclick = () => { $("tex").value = tex; show(); };
+    b.onclick = () => { $("tex").value = tex; $("tex").oninput(); };
     $("examples").append(b);
 }
 // Both get to warm up, so that the times below are fair to KaTeX's JIT compiler.
 for (let i = 0; i < 40; i++) for (const tex of Object.values(examples)) { attempt(render, tex); attempt(theirs, tex); }
-$("tex").value = examples.Ramanujan;
-$("tex").oninput = show;
+// The formula is in the address, so that it can be shared.
+$("tex").value = new URLSearchParams(location.hash.slice(1)).get("tex") ?? examples.Ramanujan;
+$("tex").oninput = () => { history.replaceState(null, "", "#" + new URLSearchParams({tex: $("tex").value})); show(); };
 show();
 
 $("go").disabled = false;

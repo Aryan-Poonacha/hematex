@@ -1,0 +1,278 @@
+/// Maths inside a finished HTML page, as KaTeX's auto-render finds it in a browser, but before the page
+/// is published. It takes `\(..\)`, `\[..\]`, `$$..$$` and the display environments in the text, and
+/// elements of class `math` or `arithmatex`, which is what Pandoc, Quarto, Sphinx, Zola and MkDocs write.
+namespace hematex
+
+pub struct Page {
+    html: str
+    formulas: u64
+    /// Formulas with a mistake. They stay in the page as they were.
+    errors: Vec<str>
+}
+
+/// What a browser would not show as text, or shows as it is.
+priv fn is_literal(tag: str) -> bool { tag is "title" | "script" | "noscript" | "style" | "textarea" | "pre" | "code" | "option" }
+const ENVIRONMENTS: [str; 6] = ["equation", "align", "alignat", "gather", "CD", "multline"]
+
+priv struct Tag { name: str, class: str, end: u64 }
+
+priv fn lower(s: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in s { out.push_byte(std.text.ascii_lower(b)) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The tag that starts at `at`, up to and with its `>`.
+priv fn read_tag(s: str, at: u64) -> Tag {
+    let b: [u8] = s
+    let i = at + 1
+    while i < b.len() && !(b[i] is ' ' | '\n' | '\t' | '\r' | '>' | '/') { i += 1 }
+    let name = lower(b[at + 1..i])
+    let class = ""
+    while i < b.len() && b[i] != '>' {
+        if b[i] is ' ' | '\n' | '\t' | '\r' | '/' { i += 1; continue }
+        let key = i
+        while i < b.len() && !(b[i] is '=' | '>' | ' ' | '\n' | '\t' | '\r') { i += 1 }
+        let is_class = lower(b[key..i]) == "class"
+        if i == b.len() || b[i] != '=' { continue }
+        i += 1
+        let from = i
+        if i < b.len() && b[i] is '"' | '\'' {
+            let quote = b[i]
+            from += 1
+            i = std.bytes.find_byte(b, from, b.len(), quote)
+        } else {
+            while i < b.len() && !(b[i] is '>' | ' ' | '\n' | '\t' | '\r') { i += 1 }
+        }
+        if is_class { class = s[from..i].clone() }
+        if i < b.len() && b[i] is '"' | '\'' { i += 1 }
+    }
+    Tag { name, class, end: if i < b.len() { i + 1 } else { i } }
+}
+
+priv fn has_class(class: str, name: str) -> bool {
+    for c in class.split_whitespace() { if c == name { return true } }
+    false
+}
+
+/// The character references that a page needs for TeX.
+priv fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while std.text.find_sub_in(s, from, s.len(), "&") is .Some(at) {
+        out.push_str(s[from..at])
+        let end = std.bytes.find_byte(s, at, std.num.min(at + 12, s.len()), ';')
+        let name: str = if end < s.len() && s.byte(end) == ';' { s[at + 1..end].clone() } else { "" }
+        let code: u64 = match name {
+            "amp" => 0x26
+            "lt" => 0x3c
+            "gt" => 0x3e
+            "quot" => 0x22
+            "apos" => 0x27
+            "nbsp" => 0xa0
+            _ => if name.starts_with("#x") || name.starts_with("#X") { std.num.parse_u64_radix(name[2..], 16) catch { _ => 0 } }
+                else if name.starts_with("#") { std.num.parse_u64(name[1..]) catch { _ => 0 } } else { 0 }
+        }
+        if code == 0 || code > 0x10ffff {
+            out.push_byte('&')
+            from = at + 1
+        } else {
+            let _ = out.push_scalar(code.to_u32())
+            from = end + 1
+        }
+    }
+    out.push_str(s[from..])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `what` stands at `at`. A slice of the text would fail in the middle of a character.
+priv fn is_at(s: str, at: u64, what: str) -> bool {
+    let b: [u8] = s
+    let w: [u8] = what
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
+/// Where `close` ends the formula that starts at `from`: not in braces and not after a backslash.
+priv fn find_close(s: str, from: u64, to: u64, close: str) -> Option<u64> {
+    let b: [u8] = s
+    let depth: i64 = 0
+    let i = from
+    while i + close.len() <= to {
+        if depth <= 0 && is_at(s, i, close) { return .Some(i) }
+        if b[i] == '\\' { i += 1 } else if b[i] == '{' { depth += 1 } else if b[i] == '}' { depth -= 1 }
+        i += 1
+    }
+    .None
+}
+
+priv struct Found { from: u64, to: u64, end: u64, display: bool }
+
+/// The formula that starts at `at`, if one does and ends before `to`.
+priv fn formula_at(s: str, at: u64, to: u64, dollars: bool) -> Option<Found> {
+    let open: u64 = 2
+    let close = ""
+    let display = true
+    if is_at(s, at, "\\(") {
+        close = "\\)"
+        display = false
+    } else if is_at(s, at, "\\[") {
+        close = "\\]"
+    } else if is_at(s, at, "$$$$") {
+        close = "$$$$"
+    } else if dollars && is_at(s, at, "$") {
+        close = "$"
+        open = 1
+        display = false
+    } else if is_at(s, at, "\\begin{") {
+        for e in ENVIRONMENTS {
+            for name in [e.clone(), "$e*"] {
+                if !is_at(s, at, "\\begin{$name}") { continue }
+                let last = "\\end{$name}"
+                let found = find_close(s, at + 8 + name.len(), to, last)?
+                return .Some(Found { from: at, to: found + last.len(), end: found + last.len(), display: true })
+            }
+        }
+        return .None
+    } else { return .None }
+    let end = find_close(s, at + open, to, close)?
+    .Some(Found { from: at + open, to: end, end: end + close.len(), display })
+}
+
+/// Renders the formulas of a page. `dollars` also takes `$..$`, which text about money has too.
+/// If the page has formulas and no KaTeX stylesheet that fits, it gets a link to `css`.
+pub fn Renderer.render_page(mut r: Renderer, html: str, dollars: bool, css: str) -> Page {
+    let b: [u8] = html
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + n / 2)
+    let page = Page { html: "", formulas: 0, errors: [] }
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '<' {
+            let end = i + 1
+            if is_at(html, i, "<!--") {
+                end = match std.text.find_sub_in(html, i, n, "-->") { .Some(e) => e + 3, .None => n }
+            } else if end < n && std.text.is_ascii_alpha(b[end]) {
+                let tag = read_tag(html, i)
+                end = tag.end
+                if is_literal(tag.name) {
+                    end = std.text.find_fold_from(html, "</${tag.name}", end) catch { NotFound { .. } => n }
+                } else if tag.name == "span" && (has_class(tag.class, "katex") || has_class(tag.class, "katex-display")) {
+                    end = after_span(html, end)
+                } else if has_class(tag.class, "math") || has_class(tag.class, "arithmatex") {
+                    let stop = std.bytes.find_byte(b, end, n, '<')
+                    let inside = html[end..stop].trim()
+                    // With delimiters, or with something else inside, it is like any other text.
+                    if is_at(html, stop, "</${tag.name}") && !inside.is_empty() && formula_at(html, first_of(html, end), stop, true) is .None {
+                        let display = tag.name == "div" || has_class(tag.class, "display") || has_class(tag.class, "math-display")
+                        let mistakes = page.errors.len()
+                        let start = out.len()
+                        push_done(mut out, html[i..end])
+                        r.render_source(html[end..stop], html[end..stop], display, mut out, mut page)
+                        if page.errors.len() > mistakes {
+                            out.truncate(start)
+                            out.push_bytes(b[i..stop])
+                        }
+                        i = stop
+                        continue
+                    }
+                }
+            }
+            out.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+        let stop = std.bytes.find_byte(b, i, n, '<')
+        let from = i
+        while i < stop {
+            if b[i] is '\\' | '$' {
+                if formula_at(html, i, stop, dollars) is .Some(f) {
+                    out.push_bytes(b[from..i])
+                    r.render_source(html[f.from..f.to], html[i..f.end], f.display, mut out, mut page)
+                    i = f.end
+                    from = i
+                    continue
+                }
+                // `\$` is a dollar sign.
+                if b[i] == '\\' && i + 1 < stop && b[i + 1] is '\\' | '$' { i += 1 }
+            }
+            i += 1
+        }
+        out.push_bytes(b[from..stop])
+        i = stop
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    let styled = css.is_empty() || html.contains(css) || has_own_style(html)
+    if page.formulas > page.errors.len() && !styled {
+        let at = std.text.find_fold_from(text, "</head", 0) catch { NotFound { .. } => 0 }
+        text = "${text[0..at]}<link rel=\"stylesheet\" href=\"$css\">\n${text[at..]}"
+    }
+    page.html = text
+    page
+}
+
+/// Whether the page has a KaTeX stylesheet that fits, or one of its own, whose version nobody can tell.
+/// The classes have other names in other versions, so one from the web must be of this version.
+priv fn has_own_style(html: str) -> bool {
+    let b: [u8] = html
+    for file in ["katex.min.css", "katex.css"] {
+        let i: u64 = 0
+        while std.text.find_sub_in(html, i, html.len(), file) is .Some(at) {
+            let from = at
+            while from > 0 && !(b[from - 1] is '"' | '\'' | '=' | '(' | ' ' | '\n') { from -= 1 }
+            let link = html[from..at]
+            if !link.contains("//") || link.contains("0.19.4") { return true }
+            i = at + 1
+        }
+    }
+    false
+}
+
+/// The first byte from `at` that is not a space.
+priv fn first_of(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    let i = at
+    while i < b.len() && b[i] is ' ' | '\n' | '\t' | '\r' { i += 1 }
+    i
+}
+
+/// The end of the span whose inside starts at `at`.
+priv fn after_span(s: str, at: u64) -> u64 {
+    let depth: u64 = 1
+    let i = at
+    while std.text.find_sub_in(s, i, s.len(), "<") is .Some(p) {
+        i = p + 1
+        if is_at(s, p, "</span") {
+            depth -= 1
+            if depth == 0 { return p }
+        } else if is_at(s, p, "<span") { depth += 1 }
+    }
+    s.len()
+}
+
+/// The tag with its class `math` as `math-done`. Pages of Pandoc and Quarto have a script that draws every
+/// `math` again when they load, and fails if that is drawn already.
+priv fn push_done(mut out: std.bytes.Bytes, tag: str) {
+    let b: [u8] = tag
+    let from: u64 = 0
+    while std.text.find_sub_in(tag, from, tag.len(), "math") is .Some(at) {
+        let end = at + 4
+        let whole = b[at - 1] is '"' | '\'' | '=' | ' ' | '\n' && b[end] is '"' | '\'' | '>' | ' ' | '\n'
+        out.push_bytes(b[from..end])
+        if whole { out.push_str("-done") }
+        from = end
+    }
+    out.push_bytes(b[from..])
+}
+
+/// `whole` is the source with its delimiters, for when it has to stay.
+priv fn Renderer.render_source(mut r: Renderer, source: str, whole: str, display: bool, mut out: std.bytes.Bytes, mut page: Page) {
+    r.set_display(display)
+    page.formulas += 1
+    let tex = unescape(source)
+    r.render_into(tex.trim(), mut out) catch { ParseError { message, .. } => {
+        out.push_str(whole)
+        page.errors.push(message.clone())
+    } }
+}

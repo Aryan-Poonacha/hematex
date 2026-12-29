@@ -1,0 +1,59 @@
+/// The C interface, for a shared library and for the WebAssembly module, which imports nothing.
+///
+/// `options` is UTF-8: `name=value` with KaTeX's names, separated by NUL. Macros are `macro=\name:body`.
+/// Both functions write their result into `out` and return its length. If that is more than `out`
+/// holds, nothing was written: call again with more room. The first byte says what follows: 0 markup,
+/// 1 the message of a mistake in the formula, 2 the message of a mistake in the options.
+/// They keep nothing between calls, so any thread may call them.
+namespace capi
+
+struct Request { set: hematex.Settings, dollars: bool, css: str }
+
+fn read_options(options: [u8]) -> Request fails { hematex.BadOption } {
+    let q = Request { set: hematex.Settings { strict: .Ignore }, dollars: false, css: "" }
+    if options.len() == 0 { return q }
+    for option in std.text.from_utf8_lossy(options).split("\0") {
+        let at = option.find("=") catch { NotFound { .. } => fail hematex.BadOption { message: "'$option' is not name=value" } }
+        let name: str = option[0..at].clone()
+        let value: str = option[at + 1..].clone()
+        match name {
+            "dollars" => q.dollars = value == "true"
+            "css" => q.css = value
+            _ => q.set.option(name, value)?
+        }
+    }
+    q
+}
+
+fn give(status: u8, result: [u8], mut out: [u8]) -> u32 {
+    let n = result.len() + 1
+    if n <= out.len() {
+        out[0] = status
+        std.slice.copy_bytes(mut out[1..n], result)
+    }
+    n.to_u32()
+}
+
+/// Renders one formula.
+@export("hematex_render")
+pub fn render(tex: [u8], options: [u8], mut out: [u8]) -> u32 {
+    let q = read_options(options) catch { hematex.BadOption { message } => return give(2, message, mut out) }
+    let html = hematex.render(std.text.from_utf8_lossy(tex), q.set) catch { hematex.ParseError { message, .. } => return give(1, message, mut out) }
+    give(0, html, mut out)
+}
+
+/// Renders the maths in a page, like `hematex html`, whose options are `dollars` and `css`. After the
+/// page come the messages of formulas with a mistake, each after a NUL.
+@export("hematex_page")
+pub fn page(html: [u8], options: [u8], mut out: [u8]) -> u32 {
+    let q = read_options(options) catch { hematex.BadOption { message } => return give(2, message, mut out) }
+    let r = hematex.Renderer.new(q.set)
+    let page = r.render_page(std.text.from_utf8_lossy(html), q.dollars, q.css)
+    let all = std.bytes.Bytes.new()
+    all.push_str(page.html)
+    for e in page.errors {
+        all.push_byte(0)
+        all.push_str(e)
+    }
+    give(0, all.view_of(), mut out)
+}

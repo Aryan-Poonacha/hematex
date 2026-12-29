@@ -1,0 +1,95 @@
+# Builds and tests every platform; a tag also puts the files on its release and, once PyPI trusts this
+# workflow (repository variable PYPI = true), on PyPI.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x86_64, os: ubuntu-24.04}
+          - {name: linux-arm64, os: ubuntu-24.04-arm}
+          - {name: macos-arm64, os: macos-15}
+          - {name: windows-x86_64, os: windows-2022}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          gh release download v0.0.26 -R anomalyco/blood -p "blood-0.0.26-${{ matrix.name }}.*" -p SHA256SUMS.txt
+          if command -v sha256sum > /dev/null; then sha256sum -c --ignore-missing SHA256SUMS.txt; else shasum -a 256 -c --ignore-missing SHA256SUMS.txt; fi
+          case ${{ matrix.name }} in windows*) 7z x blood-*.zip > /dev/null ;; *) tar xzf blood-*.tar.gz ;; esac
+          chmod -R go-w .
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$PWD/bin" >> "$GITHUB_PATH"; else echo "$PWD" >> "$GITHUB_PATH"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q clang-19 lld-19 musl-dev
+            echo BLOOD_CC=clang-19 >> "$GITHUB_ENV"
+          fi
+      - run: blood test hematex
+      - run: tools/package.sh ${{ matrix.name }}
+      - name: Test the wheel
+        run: |
+          python -m pip -q install dist/*.whl sphinx mkdocs pymdown-extensions
+          cd python/tests && python test_hematex.py
+      - name: Compare 1,000 formulas with KaTeX
+        run: |
+          mkdir k && tar xzf dist/hematex-*.tar.gz -C k && (cd k && npm install --silent katex@0.19.4)
+          node -e 'process.stdout.write(JSON.parse(fs.readFileSync("docs/formulas.json")).join("\0"))' > k/formulas
+          bin=k/hematex; [ -f $bin ] || bin=k/hematex.exe
+          KATEX_DIR=$PWD/k node tools/compare.mjs k/formulas --sep=nul --bin=$bin --jobs=2 --set=inline,display,html,mathml,soft,trust,strict,strictsoft,rules,macros
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp docs/hematex.wasm docs/hematex.js dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file CHANGES.md --title "HemaTeX ${GITHUB_REF_NAME#v}" dist/*
+  pypi:
+    if: startsWith(github.ref, 'refs/tags/') && vars.PYPI == 'true'
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-*"
+          path: all
+          merge-multiple: true
+      - run: mkdir wheels && mv all/*.whl wheels/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels

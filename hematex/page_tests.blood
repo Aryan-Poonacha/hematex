@@ -1,0 +1,61 @@
+/// `render_page` on the markup of the tools that people build sites with.
+namespace hematex
+
+/// The formulas that a page got, as `source` or `[source]` for display.
+priv fn found(html: str) -> str {
+    let r = Renderer.new(Settings { output: .Mathml })
+    let page = r.render_page(html, false, "")
+    let out = ""
+    for part in page.html.split("<math xmlns")[1..] {
+        let display = part.starts_with("=\"http://www.w3.org/1998/Math/MathML\" display")
+        let from = (part.find("application/x-tex\">") ?? 0) + 19
+        let tex: str = part[from..part.find("</annotation>") ?? from].clone()
+        out = if display { "$out[$tex]" } else { "$out$tex;" }
+    }
+    out
+}
+
+test "finds the maths of each tool" {
+    assert found("<span class=\"math inline\">a &lt; b</span><span class=\"math display\">c</span>") == "a &lt; b;[c]"
+    assert found("<span class=\"math math-inline\">a</span><span class=\"math math-display\">b</span>") == "a;[b]"
+    assert found("<span class=\"arithmatex\">\\(a\\)</span><div class=\"arithmatex\">\n\\[b\\]</div>") == "a;[b]"
+    assert found("<div class=\"math notranslate\"><span class=\"eqno\">(1)</span>\\[a\\]</div>") == "[a]"
+    assert found("\\(é&#233;&#xe9;\\)") == "ééé;"
+    assert found("<p>\\begin{align*}a&amp;b\\end{align*} \\(\\text{\\(x\\)}\\)</p>") == "[\\begin{align*}a&amp;b\\end{align*}]\\text{\\(x\\)};"
+}
+
+test "leaves everything else alone" {
+    for s in ["<p>costs $5 or $6</p>", "<pre>\\(a\\)</pre>", "<script>\"\\\\(a\\\\)\"</script>", "<!-- \\(a\\) -->", "<title>\\(a\\)</title>",
+        "<p>\\(a</p><p>b\\)</p>", "<a title=\"\\(a\\)>\" href=x>y</a>", "a < b", "<", "<p", "&amp &#; \\", "\\(é", "\\é", "é$$$$é", "&é;", "<é", "<span class=\"math inline\"></span>"] {
+        let r = Renderer.new(Settings {})
+        assert r.render_page(s, false, "x.css").html == s
+    }
+}
+
+test "a second time changes nothing" {
+    let r = Renderer.new(Settings {})
+    let once = r.render_page("<head></head>\\(\\text{\\(x\\)}\\) $$$$y$$$$ \\(\\nope\\)", false, "x.css")
+    assert once.formulas == 3 && once.errors.len() == 1
+    assert once.html.contains("href=\"x.css\"") && once.html.ends_with(" \\(\\nope\\)")
+    assert r.render_page(once.html, false, "x.css").html == once.html
+}
+
+/// The number of stylesheets after rendering a page that links `link`.
+priv fn links(link: str) -> u64 {
+    let r = Renderer.new(Settings {})
+    r.render_page("<head><link rel=\"stylesheet\" href=\"$link\"></head>\\(x\\)", false, "x.css").html.split("<link").len() - 1
+}
+
+test "adds the stylesheet unless one fits" {
+    assert links("https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css") == 2
+    assert links("https://cdn.jsdelivr.net/npm/katex@0.19.4/dist/katex.min.css") == 1
+    assert links("/assets/katex.min.css") == 1
+    assert links("site.css") == 2
+}
+
+test "keeps the scripts of Pandoc and Quarto away from what is done" {
+    let r = Renderer.new(Settings {})
+    let page = r.render_page("<span class=\"math inline\">x</span><span class=\"math inline\">\\nope</span>", false, "")
+    assert page.html.starts_with("<span class=\"math-done inline\"><span class=\"katex\">")
+    assert page.html.ends_with("<span class=\"math inline\">\\nope</span>")
+}
